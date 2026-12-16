@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QGridLayout, QSpinBox
 from . import styles as ui
 from .config import LANGUAGES, save_config
 from .notebook_page import NotebookPage
+from .settings import SettingsDialog
+from .translation import TranslationService, TranslationError
 from .styles import button, icon, label, layout, SurfaceCard
 
 
@@ -101,9 +103,14 @@ class MainWindow(QMainWindow):
         self.lang_tag = label("", "badge")
         self.pin = button("置顶", self.toggle_pin, symbol="pin")
         self.pin.setCheckable(True)
+        self.settings = button("", self.open_settings, "quiet", "gear")
+        self.settings.setToolTip("全局设置")
+        self.settings.setAccessibleName("全局设置")
+        self.settings.setFixedWidth(32)
         self.pin.setChecked(config["topmost"])
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.pin.isChecked())
-        for widget in (self.logo, self.brand, self.back, self.title, self.language, self.lang_tag, self.pin):
+        for widget in (self.logo, self.brand, self.back, self.title, self.language, self.lang_tag,
+                       self.pin, self.settings):
             header.addWidget(widget, int(widget is self.title))
         self.stack = QStackedWidget()
         self.outer.addWidget(self.stack, 1)
@@ -118,7 +125,7 @@ class MainWindow(QMainWindow):
         self.area.setWidgetResizable(True)
         self.area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         home.addWidget(self.area, 1)
-        self.detail = NotebookPage(db, self.start_review)
+        self.detail = NotebookPage(db, self.start_review, TranslationService(config.get("translation")))
         self.review = ReviewPage(db, self.go_back)
         for page in (self.dashboard, self.detail, self.review):
             self.stack.addWidget(page)
@@ -251,15 +258,30 @@ class MainWindow(QMainWindow):
         self.detail.report("")
         self.page(self.review)
 
-    def closeEvent(self, event):
+    def open_settings(self):
+        dialog = SettingsDialog(self)
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
+
+    def persist(self, service):
         if self.config_path:
             r = self.normalGeometry() if self.isMaximized() else self.geometry()
             pos = self.frameGeometry().topLeft() if not self.isMaximized() else r.topLeft()
-            try:
-                save_config(self.config_path, geometry=f"{r.width()}x{r.height()}{pos.x():+d}{pos.y():+d}",
-                            language=self.language.currentText(), topmost=self.pin.isChecked())
-            except OSError as exc:
-                ui.prompt(self, "设置保存失败", str(exc), "知道了", cancel=False)
+            save_config(self.config_path, geometry=f"{r.width()}x{r.height()}{pos.x():+d}{pos.y():+d}",
+                        language=self.language.currentText(), topmost=self.pin.isChecked(),
+                        translation=service.public_config())
+
+    def apply_translation(self, service):
+        self.persist(service)
+        self.detail.service = service
+        self.detail.cancel_query()
+        self.detail.report("翻译设置已保存")
+
+    def closeEvent(self, event):
+        try:
+            self.persist(self.detail.service)
+        except (OSError, TranslationError) as exc:
+            ui.prompt(self, "设置保存失败", str(exc), "知道了", cancel=False)
         self.detail.cancel_query()
         super().closeEvent(event)
 

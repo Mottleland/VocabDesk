@@ -31,6 +31,8 @@ def load_config(path):
             defaults["geometry"] = geometry
         if isinstance(data.get("topmost"), bool):
             defaults["topmost"] = data["topmost"]
+        if isinstance(data.get("translation"), dict):
+            defaults["translation"] = data["translation"]
     return defaults
 
 

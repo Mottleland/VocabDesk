@@ -10,6 +10,7 @@ WHITE, TINT, LINE = "#FFFFFF", "#EAF2FF", "#E7EAF0"
 ACCENTS = [(BLUE, TINT), ("#7860BE", "#F0EBFF"), ("#268980", "#E3F6F3"),
            ("#BA6082", "#FEEDF3")]
 QSS = f"""
+QToolTip {{background:white;color:{INK};border:1px solid #CAD8EE;padding:8px;}}
 QWidget {{color:{INK}; font-family:"Microsoft YaHei UI","Segoe UI"; font-size:14px;}}
 QWidget#page, QScrollArea, QScrollArea > QWidget > QWidget, QLabel {{background:transparent; border:none;}}
 QLabel#brand {{font-size:19px; font-weight:700;}}
@@ -72,6 +73,7 @@ QTextEdit#flash {{background:transparent;border:none;}}
 """
 
 PATHS = {
+    "gear": "M10 2H14L15 5L17 6L20 5L22 9L20 11V13L22 15L20 19L17 18L15 19L14 22H10L9 19L7 18L4 19L2 15L4 13V11L2 9L4 5L7 6L9 5ZM16 12A4 4 0 1 1 8 12A4 4 0 1 1 16 12",
     "book": "M12 6Q7 3 2 5V19Q7 17 12 20Q17 17 22 19V5Q17 3 12 6V20",
     "notebook": "M6 3H19Q21 3 21 5V19Q21 21 19 21H6Q4 21 4 19V5Q4 3 6 3M8 3V21M12 8H17",
     "pin": "M8 3H16L15 10L19 14V15H5V14L9 10ZM12 15V22",

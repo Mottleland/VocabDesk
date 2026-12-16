@@ -19,11 +19,11 @@ def network_message(exc, host):
     if isinstance(reason, ssl.SSLCertVerificationError):
         return "证书验证失败，请检查系统时间和证书"
     if isinstance(reason, TimeoutError):
-        return "查询超时，请稍后重试"
+        return "网络连接或读取响应超时"
     if isinstance(reason, socket.gaierror):
         return "域名解析失败，请检查 DNS 设置"
     if isinstance(reason, ConnectionError) and getproxies().get("https") and not proxy_bypass(host):
-        return "代理连接异常，请检查系统代理或代理软件"
+        return "经系统代理的连接中断，请检查代理或上游服务"
     if isinstance(reason, ssl.SSLError):
         return "安全连接失败，请检查网络设置"
     if isinstance(reason, (ConnectionResetError, RemoteDisconnected)):

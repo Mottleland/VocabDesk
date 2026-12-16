@@ -1,3 +1,6 @@
+from html import escape
+import re
+
 from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QFrame, QHeaderView, QLineEdit,
@@ -6,25 +9,39 @@ from PySide6.QtWidgets import (QFrame, QHeaderView, QLineEdit,
 from . import styles as ui
 from .batch import Batch, parse_words
 from .styles import button, label, layout, SurfaceCard
-from .translator import translate, TranslationError
+from .translator import TranslationError
+from .translation import TranslationService
+
+
+def word_tooltip(word, meaning):
+    def wrap(value):
+        # Qt rich text needs break opportunities inside long, unspaced strings.
+        plain = re.sub(r"(\S{32})(?=\S)", r"\1" + "\u200b", value)
+        return escape(plain).replace("\n", "<br>")
+    return f"<div><b>{wrap(word)}</b><br>{wrap(meaning)}</div>"
 
 
 class Lookup(QThread):
-    result = Signal(int, tuple, str, str)
+    result = Signal(int, tuple, object, str, bool)
 
-    def __init__(self, generation, fields, code):
+    def __init__(self, generation, fields, code, service, words=None):
         super().__init__()
+        self.service = service
+        self.words = words
         self.generation, self.fields, self.code = generation, fields, code
 
     def run(self):
         text = error = ""
         try:
-            text = translate(self.fields[0], self.code)
+            if self.words:
+                text = self.service.translate_batch(self.words, self.code)
+            else:
+                text = self.service.translate(self.fields[0], self.code)
         except TranslationError as exc:
             error = str(exc)
         except Exception:
             error = "查询失败，可手动填写"
-        self.result.emit(self.generation, self.fields, text, error)
+        self.result.emit(self.generation, self.fields, text, error, bool(self.words))
 
 
 class RowEditor(QFrame):
@@ -47,6 +64,8 @@ class RowEditor(QFrame):
         self.meaning.setTabChangesFocus(True)
         box.addWidget(self.meaning)
         actions = layout(horizontal=True)
+        self.engine = label(page.service.name, "muted")
+        actions.addWidget(self.engine)
         actions.addStretch()
         self.cancel = button("取消", page.close_inline, "quiet")
         self.save = button("保存修改", page.save_inline, "primary")
@@ -59,10 +78,11 @@ class RowEditor(QFrame):
 
 
 class NotebookPage(QWidget):
-    def __init__(self, db, start_review):
+    def __init__(self, db, start_review, service):
         super().__init__()
         self.setObjectName("page")
         self.db = db
+        self.service = service
         self.book = self.batch = self.editing = None
         self.inline = None
         self.generation = 0
@@ -85,6 +105,9 @@ class NotebookPage(QWidget):
         self.arrow = button("", self.caption.toggle, "quiet", "down")
         self.arrow.setAccessibleName("展开或收起添加单词")
         heading.addWidget(self.caption, 1)
+        self.engine = label(service.name, "muted")
+        self.engine.hide()
+        heading.addWidget(self.engine)
         heading.addWidget(self.progress)
         heading.addWidget(self.arrow)
         self.editor.box.addLayout(heading)
@@ -154,13 +177,19 @@ class NotebookPage(QWidget):
         self.status = label("", "muted")
         self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.status.setMinimumHeight(20)
-        box.addWidget(self.status)
+        status_line = layout(horizontal=True, gap=4)
+        status_line.addWidget(self.status, 1)
+        self.once = button("本次用 MyMemory", self.use_memory, "quiet")
+        self.once.hide()
+        status_line.addWidget(self.once)
+        box.addLayout(status_line)
         self.search.textChanged.connect(self.refresh)
         self.sort.currentIndexChanged.connect(self.refresh)
         self.word.textChanged.connect(self.controls)
         self.compact(False)
 
     def expand(self, expanded):
+        self.engine.setVisible(expanded)
         self.form.setVisible(expanded)
         self.progress.setVisible(expanded)
         self.editor.setObjectName("card" if expanded else "folded")
@@ -210,6 +239,7 @@ class NotebookPage(QWidget):
 
     def cancel_query(self):
         self.generation += 1
+        self.once.hide()
         self.busy = False
         self.controls()
 
@@ -232,6 +262,9 @@ class NotebookPage(QWidget):
             summary = " ".join(row["meaning_zh"].split())
             item = QTreeWidgetItem([row["word"], summary[:110] + ("…" if len(summary)>110 else "")])
             item.setData(0, Qt.UserRole, dict(row))
+            tooltip = word_tooltip(row["word"], row["meaning_zh"])
+            item.setToolTip(0, tooltip)
+            item.setToolTip(1, tooltip)
             item.setSizeHint(0, QSize(0, 39))
             item.setForeground(1, QColor(ui.MUTED))
             font = self.tree.font()
@@ -345,6 +378,9 @@ class NotebookPage(QWidget):
         return parse_words(value)
 
     def controls(self):
+        self.engine.setText(self.service.name)
+        if self.inline:
+            self.inline.engine.setText(self.service.name)
         for widget in (self.caption, self.arrow, self.search, self.sort):
             widget.setEnabled(self.inline is None)
         if self.inline:
@@ -356,8 +392,7 @@ class NotebookPage(QWidget):
         existing = batch.existing.get(batch.current) if batch and not self.editing else None
         self.caption.setText("批量录入" if batch and self.caption.isChecked() else "添加单词")
         self.progress.setVisible(self.caption.isChecked())
-        self.progress.setText(f"第 {batch.progress} 个" if batch else
-                              f"共识别 {len(words)} 个单词" if multiple else "")
+        self.progress.setText(batch.progress if batch else f"{len(words)} 个词" if multiple else "")
         query = f"批量添加（{len(words)}）" if multiple else "查询释义"
         if existing:
             query = "载入已有词条" if existing["notebook_id"] == self.book_id else "其他单词本已有"
@@ -378,6 +413,10 @@ class NotebookPage(QWidget):
         batch = Batch.prepare(self.db, self.language, words)
         prompt = (f"按顺序处理 {len(batch.words)} 个{batch.language}词条，每个词单独确认保存。\n"
                   f"跳过批内重复 {batch.repeats} 个，词库中已有 {len(batch.existing)} 个。")
+        count = len(batch.pending_words)
+        if self.service.engine == "llm" and count:
+            prompt += (f"\n将一次性向 {self.service.name} 发送 {count} 个新词，"
+                       f"本次输出上限为 {self.service.token_limit(count)} Token。")
         if ui.prompt(self, "批量添加", prompt, "开始添加"):
             self.batch = batch
             self.show_current()
@@ -390,8 +429,24 @@ class NotebookPage(QWidget):
         existing = batch.existing.get(batch.current)
         if existing:
             self.report(f"该词已存在于《{existing['book_name']}》")
+        elif batch.translations is not None:
+            self.use_batch_result()
+        elif self.service.engine == "llm":
+            batch.translations = {}
+            self.request(words=batch.pending_words)
         else:
             self.request()
+
+    def use_batch_result(self):
+        batch = self.batch
+        text = batch.translations.get(batch.current)
+        batch.query_failed = not text
+        if text:
+            self.meaning.setPlainText(text)
+            self.report("已填入批量释义，请确认后保存")
+        else:
+            self.report(batch.translation_error or "该词未匹配到释义，可单独查询或手动填写")
+            self.once.setVisible(self.service.engine == "llm")
 
     def report(self, text):
         prefix = f"批量录入 {self.batch.progress}  ·  " if self.batch else ""
@@ -470,12 +525,17 @@ class NotebookPage(QWidget):
             self.word.setText(words[0])
         self.request()
 
-    def request(self):
+    def use_memory(self):
+        if not self.busy and len(parse_words(self.fields()[0])) == 1:
+            self.request(TranslationService())
+
+    def request(self, service=None, words=None):
+        self.once.hide()
         self.generation += 1
         self.busy = True
         self.controls()
-        self.report("正在查询……")
-        worker = Lookup(self.generation, self.fields(), self.book["language_code"])
+        self.report(f"正在一次查询 {len(words)} 个新词……" if words else "正在查询……")
+        worker = Lookup(self.generation, self.fields(), self.book["language_code"], service or self.service, words)
         self.workers.add(worker)
         worker.result.connect(self.receive, Qt.QueuedConnection)
         worker.finished.connect(self.cleanup, Qt.QueuedConnection)
@@ -486,18 +546,30 @@ class NotebookPage(QWidget):
         self.workers.discard(worker)
         worker.deleteLater()
 
-    def receive(self, generation, fields, text, error):
+    def receive(self, generation, fields, text, error, bulk):
         if generation != self.generation:
             return
         self.busy = False
         self.controls()
+        if self.batch and bulk:
+            self.batch.translations = text if isinstance(text, dict) else {}
+            self.batch.translation_error = error
+            if fields != self.fields():
+                self.report("已保留手动输入，其余词按顺序展示")
+            else:
+                self.use_batch_result()
+            return
         if self.batch:
             self.batch.query_failed = bool(error)
         if fields != self.fields():
             self.report("输入已更改，已忽略本次查询结果")
         elif error:
             self.report(error)
+            self.once.setVisible(self.service.engine == "llm")
         else:
             field = self.inline.meaning if self.inline else self.meaning
+            if fields[1] and not ui.prompt(self, "已有释义", f"用查询结果替换当前内容？\n{text[:120]}", "替换"):
+                self.report("已保留原释义")
+                return
             field.setPlainText(text)
             self.report("查询完成，请确认后保存")

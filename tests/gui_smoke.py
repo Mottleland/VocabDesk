@@ -31,7 +31,7 @@ class WindowCase(unittest.TestCase):
         self.w = self.win.detail
         self.book = self.db.books("英语")[0]
         self.confirm = self.enterContext(patch("vocab_desk.styles.prompt", return_value=True))
-        self.lookup = self.enterContext(patch("vocab_desk.notebook_page.translate", return_value="苹果"))
+        self.lookup = self.enterContext(patch("vocab_desk.translator.translate", return_value="苹果"))
 
     def close_window(self):
         self.win.close()
@@ -127,6 +127,16 @@ class WindowTest(WindowCase):
         self.assertEqual(w.tree.topLevelItemCount(), 1)
         w.delete_button.click()
         self.assertEqual(w.tree.topLevelItemCount(), 0)
+
+    def test_full_tooltip_on_both_columns(self):
+        self.win.resize(400, 600)
+        self.db.add("英语", "long-word-" * 10, "长释义" * 50 + "\n末尾 <test>")
+        self.win.open_book(self.book)
+        item = self.w.tree.topLevelItem(0)
+        self.assertNotIn("末尾", item.text(1))
+        self.assertEqual(item.toolTip(0), item.toolTip(1))
+        self.assertIn("末尾 &lt;test&gt;", item.toolTip(0))
+        self.assertIn("long-word-", item.toolTip(1))
 
     def test_inline_edit_preserves_draft_and_cancel(self):
         self.db.add("英语", "apple", "苹果")
