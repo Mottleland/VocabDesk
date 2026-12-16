@@ -16,7 +16,7 @@ def data_dir():
 
 
 def load_config(path):
-    defaults = dict(language="英语", geometry="460x680", topmost=True)
+    defaults = dict(language="英语", geometry="760x720", topmost=True)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):

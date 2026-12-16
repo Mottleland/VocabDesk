@@ -1,83 +1,319 @@
-"""Run with python -m tests.gui_smoke on an interactive desktop."""
 import tempfile
-import tkinter as tk
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLineEdit, QMenu, QPushButton
+
 from vocab_desk.config import load_config
 from vocab_desk.database import Database
-from vocab_desk.main_window import MainWindow
+from vocab_desk.main_window import MainWindow, NotebookCard, ReviewDialog
 
 
-class WindowTest(unittest.TestCase):
-    def test_window(self):
-        with tempfile.TemporaryDirectory() as folder:
-            db = Database(Path(folder) / "test.db")
-            root = tk.Tk()
-            try:
-                root.geometry("380x520")
-                win = MainWindow(root, db, load_config(Path(folder) / "config.json"))
-                root.update()
-                print("List height", win.tree.winfo_height(), "at 380x520")
-                self.assertGreater(win.tree.winfo_height(), 48)
-                for value in (True, False, True):
-                    win.topmost.set(value)
-                    win.pin()
-                    root.update()
-                    self.assertEqual(bool(root.attributes("-topmost")), value)
-                root.geometry("500x700+50+50")
-                root.update()
-                self.assertGreater(win.tree.winfo_height(), 200)
-                win.word.set("hello")
-                with patch("vocab_desk.main_window.translate", return_value="你好"):
-                    win.query_button.invoke()
-                    self.assertTrue(win.query_button.instate(["disabled"]))
-                    root.after(350, root.quit)
-                    root.mainloop()
-                self.assertEqual(win.fields(), ("hello", "你好"))
-                self.assertFalse(win.rows)
-                win.meaning.insert("end", "世界" * 500)
-                win.save()
-                key, = win.rows
-                win.keyword.set("世界")
-                self.assertIn(key, win.rows)
-                win.keyword.set("none")
-                self.assertFalse(win.rows)
-                self.assertEqual(str(win.count.cget("text")), "1")
-                win.keyword.set("")
-                win.word.set("HELLO")
-                win.meaning.insert("end", "重复")
-                with patch("tkinter.messagebox.askyesno", return_value=True) as ask:
-                    win.save()
-                    ask.assert_called_once()
-                self.assertEqual(win.fields()[1], "你好" + "世界" * 500)
-                win.word.set("hi")
-                win.save()
-                win.language.set("法语")
-                win.switch()
-                self.assertFalse(win.rows)
-                win.language.set("英语")
-                win.switch()
-                win.tree.selection_set(key)
-                win.edit()
-                self.assertEqual(win.fields()[0], "hi")
-                with patch("tkinter.messagebox.askyesno", side_effect=[False, True]):
-                    win.delete()
-                    self.assertTrue(win.rows)
-                    win.delete()
-                    self.assertFalse(win.rows)
-                win.word.set("test")
-                with patch("vocab_desk.main_window.translate", return_value="测试"):
-                    win.query()
-                    win.meaning.insert("end", "手动输入")
-                    root.after(350, root.quit)
-                    root.mainloop()
-                self.assertEqual(win.fields()[1], "手动输入")
-            finally:
-                root.destroy()
-                db.close()
+class WindowCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setStyle("Fusion")
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.db = Database(Path(directory.name) / "test.db")
+        self.addCleanup(self.db.close)
+        self.path = Path(directory.name) / "config.json"
+        self.win = MainWindow(self.db, load_config(self.path), self.path)
+        self.addCleanup(self.close_window)
+        self.win.show()
+        self.app.processEvents()
+        self.w = self.win.detail
+        self.book = self.db.books("英语")[0]
+        self.confirm = self.enterContext(patch("vocab_desk.styles.prompt", return_value=True))
+        self.lookup = self.enterContext(patch("vocab_desk.notebook_page.translate", return_value="苹果"))
+
+    def close_window(self):
+        self.win.close()
+        for worker in list(self.w.workers):
+            worker.wait()
+        self.app.processEvents()
+        self.win.deleteLater()
+
+    def wait(self):
+        for _ in range(200):
+            QTest.qWait(10)
+            if not self.w.busy and not self.w.guard.isActive() and not self.w.workers:
+                return
+        self.fail("查询未结束")
 
 
-if __name__ == "__main__":
-    unittest.main()
+class WindowTest(WindowCase):
+    def test_book_actions(self):
+        with patch("vocab_desk.styles.prompt", side_effect=["阅读", "考试"]):
+            self.win.name_book()
+            menu, = self.win.area.widget().findChildren(QMenu)
+            menu.actions()[0].trigger()
+        book = self.db.books("英语")[1]
+        self.assertEqual(book["name"], "考试")
+        self.db.add("英语", "test", "测试", book["id"])
+        menu, = self.win.area.widget().findChildren(QMenu)
+        menu.actions()[1].trigger()
+        self.assertEqual(len(self.db.books("英语")), 1)
+        self.assertEqual(self.db.duplicate("英语", "test")["notebook_id"], self.book["id"])
+
+    def test_time_order_and_legacy_phrase(self):
+        self.db.add("英语", "Washington, D.C.", "华盛顿")
+        self.db.add("英语", "desk", "书桌")
+        self.win.open_book(self.book)
+        w = self.w
+        self.assertEqual(w.tree.topLevelItem(0).text(0), "desk")
+        w.sort.setCurrentIndex(1)
+        w.tree.setCurrentItem(w.tree.topLevelItem(0))
+        w.edit_button.click()
+        w.inline.meaning.setPlainText("华盛顿特区")
+        w.inline.save.click()
+        self.assertEqual(w.tree.topLevelItem(0).text(1), "华盛顿特区")
+
+    def test_dashboard(self):
+        win = self.win
+        self.assertFalse(win.dashboard.findChildren(QLineEdit))
+        self.db.create_book("法语", "阅读")
+        win.language.setCurrentText("法语")
+        self.app.processEvents()
+        cards = win.area.widget().findChildren(NotebookCard)
+        self.assertEqual([card.name for card in cards], ["默认单词本", "阅读"])
+        self.assertFalse(cards[0].geometry().intersects(cards[1].geometry()))
+        QTest.mouseClick(cards[1], Qt.LeftButton)
+        self.assertEqual(self.w.book["name"], "阅读")
+        self.assertFalse(win.language.isVisible())
+        win.back.click()
+        self.assertIs(win.stack.currentWidget(), win.dashboard)
+        win.pin.click()
+        self.assertFalse(win.windowFlags() & Qt.WindowStaysOnTopHint)
+        win.resize(400, 600)
+        win.close()
+        settings = load_config(self.path)
+        self.assertFalse(settings["topmost"])
+        self.assertEqual(settings["language"], "法语")
+        self.assertTrue(settings["geometry"].startswith("400x600"))
+
+    def test_single_and_edit(self):
+        self.win.open_book(self.book)
+        w = self.w
+        self.assertFalse(w.form.isVisible())
+        w.caption.click()
+        self.assertTrue(w.form.isVisible())
+        w.word.setText(" ,apple， ")
+        w.query_button.click()
+        self.wait()
+        self.lookup.assert_called_once_with("apple", "en")
+        self.assertEqual(w.fields(), ("apple", "苹果"))
+        self.assertEqual(w.tree.topLevelItemCount(), 0)
+        w.meaning.setPlainText("苹果" * 500)
+        w.save_button.click()
+        w.search.setText("none")
+        self.assertEqual(w.tree.topLevelItemCount(), 0)
+        w.search.setText("苹果")
+        w.tree.setCurrentItem(w.tree.topLevelItem(0))
+        w.edit_button.click()
+        self.assertEqual(w.fields()[1], "苹果" * 500)
+        self.assertFalse(w.form.isVisible())
+        w.inline.word.setText("fruit")
+        w.inline.save.click()
+        w.tree.setCurrentItem(w.tree.topLevelItem(0))
+        self.confirm.side_effect = [False, True]
+        w.delete_button.click()
+        self.assertEqual(w.tree.topLevelItemCount(), 1)
+        w.delete_button.click()
+        self.assertEqual(w.tree.topLevelItemCount(), 0)
+
+    def test_inline_edit_preserves_draft_and_cancel(self):
+        self.db.add("英语", "apple", "苹果")
+        self.db.add("英语", "pear", "梨")
+        self.win.resize(400, 600)
+        self.win.open_book(self.book)
+        w = self.w
+        self.assertEqual((self.win.minimumWidth(), self.win.minimumHeight()), (400, 600))
+        w.arrow.click()
+        w.word.setText("draft")
+        w.meaning.setPlainText("草稿")
+        w.caption.click()
+        self.assertFalse(w.form.isVisible())
+        self.app.processEvents()
+        item = w.tree.topLevelItem(0)
+        pos = w.tree.visualItemRect(item).center()
+        QTest.mouseClick(w.tree.viewport(), Qt.LeftButton, pos=pos)
+        QTest.mouseDClick(w.tree.viewport(), Qt.LeftButton, pos=pos)
+        QTest.qWait(40)
+        self.assertIs(w.tree.itemWidget(item, 0), w.inline)
+        self.assertEqual(w.inline.fields(), ("pear", "梨"))
+        self.assertTrue(w.inline.rect().contains(w.inline.save.geometry()))
+        self.assertFalse(w.form.isVisible())
+        w.inline.word.setText("APPLE")
+        w.inline.query.click()
+        self.wait()
+        self.assertEqual(w.inline.fields(), ("APPLE", "苹果"))
+        w.inline.save.click()
+        self.assertIn("已存在", w.status.text())
+        w.inline.cancel.click()
+        self.assertIsNone(w.inline)
+        self.assertEqual(self.db.duplicate("英语", "pear")["meaning_zh"], "梨")
+        w.caption.click()
+        self.assertEqual(w.fields(), ("draft", "草稿"))
+
+    def choose_review(self):
+        self.w.review.click()
+        dialog = self.app.activeModalWidget()
+        self.assertIsInstance(dialog, ReviewDialog)
+        return dialog
+
+    def test_popup_geometry_and_selection(self):
+        self.win.resize(400, 600)
+        for combo in (self.win.language, self.w.sort):
+            if combo is self.w.sort:
+                self.win.open_book(self.db.books(self.win.language.currentText())[0])
+            combo.showPopup()
+            QTest.qWait(80)
+            view = combo.view()
+            self.assertTrue(view.window().windowFlags() & Qt.NoDropShadowWindowHint)
+            last = combo.count() - 1
+            rect = view.visualRect(combo.model().index(last, 0))
+            self.assertTrue(view.viewport().rect().contains(rect))
+            QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=rect.center())
+            self.assertEqual(combo.currentIndex(), last)
+
+    def test_review_small_book(self):
+        for word in ["one", "two"]:
+            self.db.add("英语", word, "测试")
+        self.win.open_book(self.book)
+        dialog = self.choose_review()
+        self.assertTrue(dialog.presets["全部"].isChecked())
+        self.assertFalse(dialog.custom.isVisible())
+        dialog.presets["自定义"].click()
+        dialog.count.setValue(1)
+        self.assertEqual(dialog.round_size(), 1)
+        dialog.presets["20"].click()
+        self.assertFalse(dialog.custom.isVisible())
+        self.assertIn("仅有 2", dialog.plan.text())
+        dialog.start.click()
+        self.assertEqual(len(self.win.review.words), 2)
+
+    def test_review_options(self):
+        self.win.open_book(self.book)
+        self.assertFalse(self.w.review.isEnabled())
+        for i in range(53):
+            self.db.add("英语", str(i), "测试")
+        self.w.refresh()
+        dialog = self.choose_review()
+        self.assertTrue(dialog.presets["20"].isChecked())
+        self.assertEqual(dialog.round_size(), 20)
+        self.assertFalse(dialog.custom.isVisible())
+        for text, n in [("10", 10), ("50", 50), ("20", 20), ("全部", 53)]:
+            dialog.presets[text].click()
+            self.assertEqual(dialog.round_size(), n)
+            self.assertFalse(dialog.custom.isVisible())
+            self.assertIn(str(n), dialog.plan.text())
+            self.assertIn(str(n), dialog.start.text())
+        dialog.presets["自定义"].click()
+        self.assertTrue(dialog.custom.isVisible())
+        dialog.count.setValue(53)
+        self.assertEqual((dialog.count.minimum(), dialog.count.maximum()), (1, 53))
+        buttons = {b.text(): b for b in dialog.findChildren(QPushButton)}
+        buttons["+"].click()
+        self.assertEqual(dialog.count.value(), 53)
+        buttons["−"].click()
+        self.assertEqual(dialog.count.value(), 52)
+        dialog.count.setValue(1)
+        buttons["−"].click()
+        self.assertEqual(dialog.count.value(), 1)
+        dialog.count.setValue(7)
+        self.assertTrue(dialog.presets["自定义"].isChecked())
+        self.assertEqual(dialog.round_size(), 7)
+        dialog.presets["10"].click()
+        self.assertEqual(dialog.round_size(), 10)
+        dialog.presets["自定义"].click()
+        self.assertEqual(dialog.round_size(), 7)
+        dialog.cancel.click()
+        self.assertTrue(self.w.isVisible())
+        self.assertTrue(all(row["last_reviewed_at"] is None for row in self.db.search("英语")))
+        dialog = self.choose_review()
+        dialog.presets["10"].click()
+        dialog.start.click()
+        r = self.win.review
+        for _ in range(10):
+            r.reveal.click()
+            r.next.click()
+        self.assertIn("10 / 10", r.progress.text())
+        self.assertEqual(sum(row["review_count"] for row in self.db.search("英语")), 10)
+
+    def test_review_fixed_round_and_exit(self):
+        for word in ["a", "b", "c"]:
+            self.db.add("英语", word, "测试")
+        self.win.open_book(self.book)
+        dialog = self.choose_review()
+        dialog.presets["自定义"].click()
+        dialog.count.setValue(2)
+        dialog.start.click()
+        r = self.win.review
+        self.assertIn("1 / 2", r.progress.text())
+        first, second = r.words
+        r.reveal.click()
+        self.assertIsNone(self.db.duplicate("英语", first["word"])["last_reviewed_at"])
+        with patch.object(self.db, "complete", return_value=False):
+            r.next.click()
+            self.assertEqual(r.completed, 0)
+            self.assertEqual(r.current, first)
+        r.next.click()
+        r.next.click()
+        self.assertEqual(r.current, second)
+        self.assertIn("2 / 2", r.progress.text())
+        r.reveal.click()
+        self.win.back.click()
+        self.assertEqual(r.words, [])
+        self.assertEqual(self.db.duplicate("英语", first["word"])["review_count"], 1)
+        self.assertIsNone(self.db.duplicate("英语", second["word"])["last_reviewed_at"])
+        self.choose_review().start.click()
+        self.assertEqual(r.words[-1]["id"], first["id"])
+        for _ in range(3):
+            r.reveal.click()
+            r.next.click()
+        self.assertIn("本轮复习完成", r.progress.text())
+        self.assertIn("3 / 3", r.progress.text())
+        self.assertTrue(r.done.isVisible())
+
+    def test_review_and_layout(self):
+        self.db.add("英语", "word", "释义")
+        self.win.open_book(self.book)
+        for size in [(400,600), (760,720)]:
+            self.win.resize(*size)
+            self.app.processEvents()
+            self.assertTrue(self.w.rect().contains(self.w.listing.geometry()))
+            self.assertFalse(self.w.editor.geometry().intersects(self.w.listing.geometry()))
+            self.assertGreater(self.w.tree.height(), 40)
+            self.assertTrue(30 <= self.w.editor.height() <= 36)
+            folded = self.w.listing.height()
+            self.w.caption.click()
+            QTest.qWait(40)
+            self.assertGreater(folded - self.w.listing.height(), 140)
+            self.w.arrow.click()
+            QTest.qWait(40)
+            self.assertEqual(self.w.listing.height(), folded)
+        dialog = self.choose_review()
+        self.assertEqual(dialog.round_size(), 1)
+        self.assertIn("全部复习", dialog.plan.text())
+        dialog.start.click()
+        r = self.win.review
+        self.assertEqual(r.meaning.toPlainText(), "")
+        r.reveal.click()
+        self.assertEqual(r.meaning.toPlainText(), "释义")
+        self.win.back.click()
+        self.assertEqual(self.db.minimum(self.book["id"]), 0)
+        self.choose_review().start.click()
+        r.reveal.click()
+        r.next.click()
+        r.next.click()
+        self.assertEqual(self.db.minimum(self.book["id"]), 1)
+        self.assertTrue(r.done.isVisible())
+        r.done.click()
+        self.assertTrue(self.w.isVisible())

@@ -1,436 +1,416 @@
-import queue
+from datetime import date, datetime
+import re
 import sqlite3
-import threading
-import tkinter as tk
-from tkinter import messagebox, ttk
+
+from PySide6.QtCore import Qt, Signal, QSize
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QGridLayout, QSpinBox,
+    QMainWindow, QMenu, QScrollArea, QSizePolicy, QStackedWidget,
+    QTextEdit, QWidget)
 
 from . import styles as ui
-from .batch import Batch, parse_words
-from .config import LANGUAGES
-from .translator import translate, TranslationError
+from .config import LANGUAGES, save_config
+from .notebook_page import NotebookPage
+from .styles import button, icon, label, layout, SurfaceCard
 
 
-def lookup(results, word, code):
-    try:
-        results.put((translate(word, code), None))
-    except TranslationError as exc:
-        results.put((None, str(exc)))
-    except Exception:
-        results.put((None, "查询失败，可手动填写"))
+class NotebookCard(SurfaceCard):
+    opened = Signal()
 
+    def __init__(self, book, index, owner):
+        super().__init__("book", 17, 7)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName(book["name"])
+        self.setMinimumHeight(172)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.opened.connect(lambda: owner.open_book(book))
+        color, bg = ui.ACCENTS[index % len(ui.ACCENTS)]
+        top = layout(horizontal=True)
+        badge = label(center=True)
+        badge.setFixedSize(38, 38)
+        badge.setStyleSheet(f"background:{bg}; border-radius:11px")
+        badge.setPixmap(icon("book" if book["is_default"] else "notebook", color, 24).pixmap(QSize(24, 24), self.devicePixelRatioF()))
+        top.addWidget(badge)
+        top.addStretch()
+        if not book["is_default"]:
+            more = button("", role="quiet", symbol="more")
+            more.setToolTip("单词本选项")
+            menu = QMenu(more)
+            menu.addAction("重命名", lambda: owner.name_book(book))
+            menu.addAction("删除单词本", lambda: owner.remove_book(book))
+            more.clicked.connect(lambda: menu.popup(more.mapToGlobal(more.rect().bottomLeft())))
+            top.addWidget(more)
+        self.box.addLayout(top)
+        self.name = book["name"]
+        self.title = label("", "title")
+        self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.title.setToolTip(self.name)
+        self.box.addWidget(self.title)
+        self.box.addWidget(label(f"{book['language_name']}   ·   {book['total']} 个单词"))
+        self.box.addStretch()
+        stamp = datetime.fromisoformat(book["updated_at"])
+        days = (date.today() - stamp.date()).days
+        when = ["今天", "昨天"][days] if days in (0, 1) else stamp.strftime("%Y-%m-%d")
+        bottom = layout(horizontal=True, gap=5)
+        bottom.addWidget(label(f"最近更新  {when}", "muted"))
+        bottom.addStretch()
+        arrow = label()
+        arrow.setPixmap(icon("next").pixmap(QSize(18, 18), self.devicePixelRatioF()))
+        bottom.addWidget(arrow)
+        self.box.addLayout(bottom)
 
-class MainWindow:
-    def __init__(self, root, db, config):
-        self.root = root
-        self.db = db
-        self.language = tk.StringVar(value=config["language"])
-        self.topmost = tk.BooleanVar(value=config["topmost"])
-        self.keyword = tk.StringVar()
-        self.word = tk.StringVar()
-        self.status = tk.StringVar(value="就绪")
-        self.edit_id = None
-        self.original_word = None
-        self.revision = 0
-        self.rows = {}
-        self.batch = None
-        self.busy = False
-        self.guard = None
-        ui.setup(root)
-        self.build()
-        self.word.trace_add("write", self.update_controls)
-        self.update_controls()
-        self.keyword.trace_add("write", lambda *_: self.refresh())
-        self.refresh()
-        self.entry.focus_set()
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.title.setText(self.title.fontMetrics().elidedText(self.name, Qt.ElideRight, self.width()-36))
 
-    def pin(self):
-        self.root.attributes("-topmost", self.topmost.get())
-        self.pin_button.configure(text="✓ 置顶" if self.topmost.get() else "置顶",
-                                  style="Accent.TButton" if self.topmost.get() else "TButton")
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.opened.emit()
 
-    def build(self):
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(0, weight=1)
-        page = ttk.Frame(self.root, padding=(12, 9), style="Page.TFrame")
-        page.grid(sticky="nsew")
-        page.columnconfigure(0, weight=1)
-        page.rowconfigure(2, weight=1)
-
-        def line(parent, row, weight=0, **options):
-            frame = ttk.Frame(parent, **options)
-            frame.grid(row=row, column=0, sticky="ew")
-            frame.columnconfigure(weight, weight=1)
-            return frame
-
-        header = line(page, 0, 1, style="Page.TFrame")
-        book = tk.Canvas(header, width=26, height=26, bg=ui.BLUE, highlightthickness=0)
-        book.grid(row=0, column=0, padx=(0, 7))
-        book.create_polygon(4, 6, 11, 7, 12, 9, 12, 21, 10, 19, 4, 18, fill=ui.WHITE)
-        book.create_polygon(22, 6, 15, 7, 14, 9, 14, 21, 16, 19, 22, 18, fill=ui.WHITE)
-        ttk.Label(header, text="Vocab Desk", style="Brand.TLabel").grid(row=0, column=1, sticky="w")
-        self.languages = ttk.Combobox(header, values=list(LANGUAGES), state="readonly",
-                                      textvariable=self.language, width=9)
-        self.languages.grid(row=0, column=2, padx=6)
-        self.languages.bind("<<ComboboxSelected>>", self.switch)
-        self.pin_button = ttk.Button(header, command=self.toggle_pin)
-        self.pin_button.grid(row=0, column=3)
-        self.pin()
-
-        card = line(page, 1, style="Card.TFrame", padding=(12, 9))
-        card.grid_configure(pady=9)
-        title = line(card, 0)
-        self.word_label = ttk.Label(title, text="添加单词", style="Title.TLabel")
-        self.word_label.grid(row=0, column=0, sticky="w")
-        self.progress = ttk.Label(title, style="Hint.TLabel")
-        self.progress.grid(row=0, column=1)
-        inputs = line(card, 1)
-        inputs.grid_configure(pady=(6, 3))
-        self.entry = ttk.Entry(inputs, textvariable=self.word, width=1)
-        self.entry.grid(row=0, column=0, sticky="ew")
-        self.entry.bind("<Return>", lambda _: self.query_button.invoke())
-        self.query_button = ttk.Button(inputs, style="Accent.TButton", command=self.query)
-        self.query_button.grid(row=0, column=1, padx=(7, 0))
-        self.hint = ttk.Label(card, style="Hint.TLabel", width=1)
-        self.hint.grid(row=2, column=0, sticky="ew")
-        caption = line(card, 3)
-        caption.grid_configure(pady=(6, 4))
-        ttk.Label(caption, text="中文释义").grid(row=0, column=0, sticky="w")
-        ttk.Label(caption, text="自动释义仅供参考，可自行修改",
-                  style="Hint.TLabel").grid(row=0, column=1)
-        editor = line(card, 4)
-        self.meaning = tk.Text(editor, wrap="char", height=4, width=1, font="TkDefaultFont",
-                               relief="flat", borderwidth=0, padx=7, pady=5,
-                               background=ui.WHITE, foreground=ui.INK, highlightthickness=1,
-                               highlightbackground=ui.LINE, highlightcolor=ui.BLUE)
-        self.meaning.grid(row=0, column=0, sticky="ew")
-        scroll = ttk.Scrollbar(editor, command=self.meaning.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
-        self.meaning.configure(yscrollcommand=scroll.set)
-
-        actions = line(card, 5)
-        actions.grid_configure(pady=(8, 0))
-        self.save_button = ttk.Button(actions, style="Primary.TButton", command=self.save)
-        self.save_button.grid(row=0, column=0, sticky="ew")
-        self.secondary = ttk.Button(actions, command=self.clear_or_skip)
-        self.secondary.grid(row=0, column=1, padx=(7, 0))
-        self.stop = ttk.Button(actions, text="结束批量", command=self.finish_batch)
-        self.stop.grid(row=0, column=2, padx=(7, 0))
-        self.stop.grid_remove()
-
-        listing = line(page, 2, style="Card.TFrame", padding=(12, 8))
-        listing.grid_configure(sticky="nsew")
-        listing.rowconfigure(2, weight=1)
-        toolbar = line(listing, 0, 2)
-        ttk.Label(toolbar, text="我的生词", style="Title.TLabel").grid(row=0, column=0)
-        self.count = ttk.Label(toolbar, style="Count.TLabel")
-        self.count.grid(row=0, column=1, padx=7)
-        self.edit_button = ttk.Button(toolbar, text="编辑", command=self.edit, style="Quiet.TButton")
-        self.edit_button.grid(row=0, column=3)
-        self.delete_button = ttk.Button(toolbar, text="删除", command=self.delete, style="Delete.TButton")
-        self.delete_button.grid(row=0, column=4)
-        search = line(listing, 1, 1)
-        search.grid_configure(pady=(6, 4))
-        ttk.Label(search, text="搜索", style="Hint.TLabel").grid(row=0, column=0, padx=(0, 7))
-        ttk.Entry(search, textvariable=self.keyword, width=1).grid(row=0, column=1, sticky="ew")
-        ttk.Button(search, text="清除", command=lambda: self.keyword.set(""),
-                   style="Quiet.TButton").grid(row=0, column=2, padx=(4, 0))
-
-        self.tree = ttk.Treeview(listing, columns=("word", "meaning"), height=1,
-                                 show="", selectmode="browse")
-        self.tree.column("word", width=95, minwidth=65)
-        self.tree.column("meaning", width=185, minwidth=90)
-        self.tree.grid(row=2, column=0, sticky="nsew")
-        self.scroll = ttk.Scrollbar(listing, command=self.tree.yview)
-        self.scroll.grid(row=2, column=1, sticky="ns")
-        self.tree.configure(yscrollcommand=self.scroll.set)
-        self.tree.bind("<Double-1>", self.double_click)
-        self.empty = ttk.Label(listing, style="Hint.TLabel", anchor="center")
-        self.empty.grid(row=2, column=0, sticky="nsew")
-        ttk.Label(page, textvariable=self.status, width=1, style="Status.TLabel").grid(
-            row=3, column=0, sticky="ew", pady=(6, 0))
-        self.root.bind("<Configure>", self.resize, add="+")
-
-    def resize(self, event):
-        if event.widget == self.root:
-            height = 3 if event.height < 590 else 4
-            if self.meaning.cget("height") != height:
-                self.meaning.configure(height=height)
-
-    def toggle_pin(self):
-        self.topmost.set(not self.topmost.get())
-        self.pin()
-
-    def db_error(self, exc):
-        messagebox.showerror("数据库操作失败", f"{self.db.path}\n{exc}", parent=self.root)
-
-    def refresh(self):
-        self.tree.delete(*self.tree.get_children())
-        self.rows.clear()
-        try:
-            self.count.configure(text=str(self.db.count(self.language.get())))
-            for row in self.db.search(self.language.get(), self.keyword.get()):
-                key = str(row["id"])
-                self.rows[key] = row
-                summary = " ".join(row["meaning_zh"].split())
-                if len(summary) > 60:
-                    summary = summary[:60] + "…"
-                self.tree.insert("", "end", iid=key, values=(row["word"], summary))
-            if self.rows:
-                self.empty.grid_remove()
-                self.scroll.grid()
-            else:
-                self.scroll.grid_remove()
-                self.empty.configure(text="没有匹配的生词" if self.keyword.get().strip()
-                                     else "还没有生词，输入一个单词开始吧。")
-                self.empty.grid()
-        except sqlite3.Error as exc:
-            self.db_error(exc)
-
-    def switch(self, event=None):
-        self.clear()
-        self.keyword.set("")
-
-    def clear(self):
-        self.revision += 1
-        self.edit_id = None
-        self.original_word = None
-        self.busy = False
-        self.word.set("")
-        self.meaning.delete("1.0", "end")
-        self.status.set("就绪")
-        self.entry.focus_set()
-
-    def load(self, row):
-        self.clear()
-        self.edit_id = row["id"]
-        self.original_word = row["word"]
-        self.word.set(row["word"])
-        self.meaning.insert("1.0", row["meaning_zh"])
-        self.status.set("正在编辑已有词条")
-
-    def double_click(self, event):
-        key = self.tree.identify_row(event.y)
-        if not self.batch and key in self.rows:
-            self.load(self.rows[key])
-
-    def selected(self):
-        if self.batch:
-            return None
-        selection = self.tree.selection()
-        if selection:
-            return self.rows[selection[0]]
-        self.status.set("请先选择词条")
-
-    def edit(self):
-        row = self.selected()
-        if row:
-            self.load(row)
-
-    def delete(self):
-        row = self.selected()
-        if not row or not messagebox.askyesno(
-            "删除词条", f"确定删除「{row['word'][:50]}」吗？", parent=self.root
-        ):
-            return
-        try:
-            self.db.delete(row["id"])
-        except sqlite3.Error as exc:
-            self.db_error(exc)
-            return
-        if self.edit_id == row["id"]:
-            self.clear()
-        self.refresh()
-        self.status.set("已删除")
-
-    def fields(self):
-        return self.word.get().strip(), self.meaning.get("1.0", "end-1c").strip()
-
-    def input_words(self):
-        text = self.word.get().strip()
-        # Existing records may predate comma-separated input.
-        if self.edit_id and text == self.original_word:
-            return [text]
-        return parse_words(text)
-
-    def update_controls(self, *_):
-        batch = self.batch
-        words = self.input_words()
-        multiple = len(words) > 1
-        existing = batch and batch.current in batch.existing and self.edit_id is None
-        if batch:
-            self.word_label.configure(text="批量录入")
-            self.progress.configure(text=f"{batch.language}   第 {batch.progress} 个")
-            hint = "该词已存在，可载入编辑或跳过" if existing else "确认释义后保存，或跳过当前词"
-            query = "载入已有词条" if existing else "查询释义"
-            self.stop.grid()
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Space):
+            self.opened.emit()
         else:
-            self.word_label.configure(text="编辑单词" if self.edit_id else "添加单词")
-            self.progress.configure(text="")
-            hint = f"共识别 {len(words)} 个单词" if multiple else "多个单词可用逗号分隔"
-            query = f"批量添加（{len(words)}）" if multiple else "查询释义"
-            self.stop.grid_remove()
-        self.hint.configure(text=hint)
-        self.query_button.configure(text="查询中…" if self.busy else query)
-        self.save_button.configure(text="保存并下一个" if batch else
-                                   ("保存修改" if self.edit_id else "保存生词"))
-        self.secondary.configure(text="跳过" if batch else "清空")
-        self.entry.configure(state="readonly" if batch else "normal")
-        self.languages.configure(state="disabled" if batch else "readonly")
-        for button in (self.edit_button, self.delete_button):
-            button.state(["disabled" if batch else "!disabled"])
-        self.query_button.state(["disabled" if self.busy else "!disabled"])
-        blocked = self.busy or self.guard
-        self.secondary.state(["disabled" if batch and blocked else "!disabled"])
-        disable_save = (blocked or existing) if batch else multiple
-        self.save_button.state(["disabled" if disable_save else "!disabled"])
+            super().keyPressEvent(event)
 
-    def start_batch(self, words):
+
+class MainWindow(QMainWindow):
+    def __init__(self, db, config, config_path=None):
+        super().__init__()
+        self.db = db
+        self.config_path = config_path
+        self.setWindowTitle("Vocab Desk")
+        self.setWindowIcon(icon("book", size=32))
+        self.setMinimumSize(400, 600)
+        self.setStyleSheet(ui.QSS)
+        root = ui.Background()
+        self.setCentralWidget(root)
+        self.outer = layout(root, margin=22, gap=14)
+        header = layout(horizontal=True, gap=6)
+        self.outer.addLayout(header)
+        self.brand = label("Vocab Desk", "brand")
+        self.logo = label()
+        self.logo.setPixmap(icon("book", size=30).pixmap(QSize(30, 30), self.devicePixelRatioF()))
+        self.back = button("我的单词本", self.go_back, symbol="back")
+        self.title = label("", "title", True)
+        self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.language = ui.Selector()
+        self.language.addItems(list(LANGUAGES))
+        self.language.setCurrentText(config["language"])
+        self.language.setMinimumWidth(115)
+        self.lang_tag = label("", "badge")
+        self.pin = button("置顶", self.toggle_pin, symbol="pin")
+        self.pin.setCheckable(True)
+        self.pin.setChecked(config["topmost"])
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, self.pin.isChecked())
+        for widget in (self.logo, self.brand, self.back, self.title, self.language, self.lang_tag, self.pin):
+            header.addWidget(widget, int(widget is self.title))
+        self.stack = QStackedWidget()
+        self.outer.addWidget(self.stack, 1)
+        self.dashboard = QWidget()
+        self.dashboard.setObjectName("page")
+        home = layout(self.dashboard, gap=7)
+        home.setContentsMargins(0, 10, 0, 0)
+        home.addWidget(label("我的单词本", "heading"))
+        self.tip = label("", "muted")
+        home.addWidget(self.tip)
+        self.area = QScrollArea()
+        self.area.setWidgetResizable(True)
+        self.area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        home.addWidget(self.area, 1)
+        self.detail = NotebookPage(db, self.start_review)
+        self.review = ReviewPage(db, self.go_back)
+        for page in (self.dashboard, self.detail, self.review):
+            self.stack.addWidget(page)
+        self.language.currentTextChanged.connect(self.home)
+        self.home()
+        self.restore_geometry(config["geometry"])
+
+    def restore_geometry(self, geometry):
+        match = re.fullmatch(r"(\d+)x(\d+)(?:([+-]-?\d+)([+-]-?\d+))?", geometry)
+        if not match:
+            return
+        w, h, x, y = match.groups()
+        self.resize(int(w), int(h))
+        if x:
+            self.move(int(x.lstrip("+")), int(y.lstrip("+")))
+            if not any(s.availableGeometry().contains(self.frameGeometry().center())
+                       for s in QApplication.screens()):
+                self.move(QApplication.primaryScreen().availableGeometry().center() - self.rect().center())
+
+    def toggle_pin(self, checked):
+        position = self.pos()
+        self.setWindowFlag(Qt.WindowStaysOnTopHint, checked)
+        self.show()
+        self.move(position)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not hasattr(self, "stack"):
+            return
+        margin = 14 if self.height() < 640 or self.width() < 615 else 22
+        self.outer.setContentsMargins(margin, margin, margin, margin)
+        self.detail.compact(self.height() < 640 or self.width() < 500)
+        self.update_title()
+
+    def update_title(self):
+        narrow = self.width() < 500
+        self.logo.setVisible(not narrow and self.stack.currentWidget() is self.dashboard)
+        back = "退出复习" if self.stack.currentWidget() is self.review else "我的单词本"
+        self.back.setText("返回" if narrow and back == "我的单词本" else back)
+        self.back.setToolTip(back)
+        self.title.setText(self.title.fontMetrics().elidedText(
+            self.title.toolTip(), Qt.ElideRight, max(80, self.width() - (295 if narrow else 365))))
+
+    def page(self, target):
+        home = target is self.dashboard
+        for widget in (self.language, self.logo, self.brand):
+            widget.setVisible(home)
+        self.back.setVisible(not home)
+        self.lang_tag.setVisible(not home)
+        self.lang_tag.setText(self.language.currentText())
+        self.title.setToolTip("" if home else self.detail.book["name"])
+        self.stack.setCurrentWidget(target)
+        self.update_title()
+
+    def home(self):
+        self.detail.reset()
+        self.page(self.dashboard)
+        books = self.db.books(self.language.currentText())
+        empty = len(books) == 1 and not books[0]["total"]
+        self.tip.setText("进入单词本，开始添加生词" if empty else "选择一个单词本开始管理和复习")
+        body = QWidget()
+        body.setObjectName("page")
+        grid = QGridLayout(body)
+        grid.setContentsMargins(4, 12, 6, 12)
+        grid.setSpacing(14)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        grid.setRowStretch(len(books)//2 + 1, 1)
+        for i, book in enumerate(books):
+            grid.addWidget(NotebookCard(book, i, self), i // 2, i % 2)
+        new = button(" 新建单词本", lambda: self.name_book(), "new", "plus")
+        new.setMinimumHeight(172)
+        new.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+        grid.addWidget(new, len(books)//2, len(books)%2)
+        self.area.setWidget(body)
+
+    def name_book(self, book=None):
+        name = ui.prompt(self, "重命名单词本" if book else "新建单词本",
+                         "单词本名称", "保存" if book else "创建", initial=book["name"] if book else "")
+        if name is False:
+            return
         try:
-            batch = Batch.prepare(self.db, self.language.get(), words)
-        except sqlite3.Error as exc:
-            self.db_error(exc)
+            if book:
+                self.db.rename_book(book["id"], name)
+            else:
+                self.db.create_book(self.language.currentText(), name)
+        except (ValueError, sqlite3.IntegrityError) as exc:
+            ui.prompt(self, "无法保存单词本", str(exc), "知道了", cancel=False)
             return
-        prompt = (f"即将按顺序处理 {len(batch.words)} 个{batch.language}词条。\n"
-                  f"已跳过批内重复 {batch.repeats} 个，待处理中已有 {len(batch.existing)} 个。\n"
-                  "每个词都需要单独确认保存。")
-        if not messagebox.askokcancel("开始批量添加", prompt, parent=self.root):
+        self.home()
+
+    def remove_book(self, book):
+        if ui.prompt(self, "删除单词本",
+                f"确定删除《{book['name'][:50]}》？其中的单词和复习记录将移至同语言的默认单词本。",
+                "删除单词本", danger=True):
+            self.db.delete_book(book["id"])
+            self.home()
+
+    def open_book(self, book):
+        self.detail.open_book(book)
+        self.page(self.detail)
+        self.detail.tree.setFocus()
+
+    def go_back(self):
+        if self.stack.currentWidget() is self.review:
+            self.review.reset()
+            self.page(self.detail)
+            self.detail.refresh()
+        else:
+            self.home()
+
+    def start_review(self):
+        book = self.detail.book
+        total = self.db.count(book["language_name"], book["id"])
+        if not total:
+            self.detail.refresh()
+            self.detail.report("请先添加单词")
             return
-        self.batch = batch
+        dialog = ReviewDialog(self, book, total)
+        dialog.accepted.connect(lambda: self.begin_round(book["id"], dialog.round_size()))
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
+
+    def begin_round(self, book_id, count):
+        if not self.review.start(book_id, count):
+            self.detail.refresh()
+            self.detail.report("请先添加单词")
+            return
+        self.detail.cancel_query()
+        self.detail.report("")
+        self.page(self.review)
+
+    def closeEvent(self, event):
+        if self.config_path:
+            r = self.normalGeometry() if self.isMaximized() else self.geometry()
+            pos = self.frameGeometry().topLeft() if not self.isMaximized() else r.topLeft()
+            try:
+                save_config(self.config_path, geometry=f"{r.width()}x{r.height()}{pos.x():+d}{pos.y():+d}",
+                            language=self.language.currentText(), topmost=self.pin.isChecked())
+            except OSError as exc:
+                ui.prompt(self, "设置保存失败", str(exc), "知道了", cancel=False)
+        self.detail.cancel_query()
+        super().closeEvent(event)
+
+
+class ReviewDialog(ui.Dialog):
+    def __init__(self, parent, book, total):
+        super().__init__(parent, "开始复习")
+        self.total = total
+        box = self.box
+        name = f"{book['language_name']} · {book['name']}"
+        title = label("", "title")
+        title.setText(title.fontMetrics().elidedText(name, Qt.ElideRight, 310))
+        title.setToolTip(name)
+        box.addWidget(title)
+        box.addWidget(label(f"共有 {total} 个单词", "muted"))
+        box.addWidget(label("选择本轮数量"))
+        options = layout(horizontal=True, gap=5)
+        box.addLayout(options)
+        self.group = QButtonGroup(self)
+        self.presets = {}
+        for text in ("10", "20", "50", "全部", "自定义"):
+            btn = button(text, role="quantity")
+            btn.setAutoDefault(False)
+            btn.setCheckable(True)
+            self.group.addButton(btn)
+            options.addWidget(btn, 1)
+            self.presets[text] = btn
+        self.custom = QWidget()
+        self.custom.setObjectName("page")
+        custom = layout(self.custom, horizontal=True)
+        custom.addWidget(label(f"自定义（1–{total}）"))
+        custom.addStretch()
+        self.count = QSpinBox()
+        self.count.setRange(1, total)
+        self.count.setValue(min(20, total))
+        self.count.setButtonSymbols(QSpinBox.NoButtons)
+        self.count.setMinimumWidth(84)
+        self.count.setAlignment(Qt.AlignCenter)
+        minus = button("−", self.count.stepDown)
+        plus = button("+", self.count.stepUp)
+        for btn in (minus, plus):
+            btn.setAutoDefault(False)
+            btn.setFixedWidth(36)
+        custom.addWidget(minus)
+        custom.addWidget(self.count)
+        custom.addWidget(plus)
+        box.addWidget(self.custom)
+        self.plan = label("", "muted")
+        box.addWidget(self.plan)
+        actions = layout(horizontal=True)
+        actions.addStretch()
+        self.cancel = button("取消", self.reject)
+        self.start = button("开始复习", self.accept, "primary")
+        self.start.setDefault(True)
+        actions.addWidget(self.cancel)
+        actions.addWidget(self.start)
+        box.addLayout(actions)
+        self.presets["全部" if total < 20 else "20"].setChecked(True)
+        self.group.buttonClicked.connect(self.update_plan)
+        self.count.valueChanged.connect(self.update_plan)
+        self.update_plan()
+
+    def round_size(self):
+        choice = self.group.checkedButton().text()
+        if choice == "自定义":
+            return self.count.value()
+        return self.total if choice == "全部" else min(int(choice), self.total)
+
+    def update_plan(self):
+        choice = self.group.checkedButton().text()
+        custom = choice == "自定义"
+        self.custom.setVisible(custom)
+        size = self.round_size()
+        if choice.isdigit() and int(choice) > self.total:
+            text = f"本册仅有 {size} 个单词，本轮全部复习"
+        elif choice == "全部":
+            text = f"全部复习，共 {size} 个单词"
+        elif custom:
+            text = f"自定义数量，本轮复习 {size} 个单词"
+        else:
+            text = f"本轮复习 {size} 个单词"
+        self.plan.setText(text)
+        self.start.setText(f"开始复习（{size} 个）")
+        self.box.activate()
+        self.resize(self.width(), self.minimumSizeHint().height())
+
+
+class ReviewPage(SurfaceCard):
+    def __init__(self, db, back):
+        super().__init__(margin=30, gap=16)
+        self.db = db
+        self.progress = label("", "muted", True)
+        self.box.addWidget(self.progress)
+        self.box.addStretch(1)
+        self.term = QTextEdit(readOnly=True)
+        self.meaning = QTextEdit(readOnly=True)
+        for field in (self.term, self.meaning):
+            field.setObjectName("flash")
+            self.box.addWidget(field, 2)
+        self.term.setStyleSheet("font-size:32px;font-weight:600;")
+        self.meaning.setStyleSheet(f"font-size:19px;color:{ui.MUTED}")
+        self.reveal = button("显示中文释义", self.show_answer, "soft")
+        self.next = button("下一个", self.complete, "primary", "next")
+        self.done = button("返回单词本", back, "primary")
+        for btn in (self.reveal, self.next, self.done):
+            btn.setMinimumWidth(180)
+            self.box.addWidget(btn, 0, Qt.AlignHCenter)
+
+    def reset(self):
+        self.words = []
+        self.current = None
+        self.revealed = False
+        self.completed = 0
+
+    def start(self, book_id, count):
+        self.reset()
+        self.book_id = book_id
+        self.words = self.db.review_words(book_id, count)
+        if not self.words:
+            return False
         self.show_current()
+        return True
 
     def show_current(self):
-        batch = self.batch
-        self.revision += 1
-        self.edit_id = None
-        self.meaning.delete("1.0", "end")
-        self.word.set(batch.current)
-        self.entry.xview_moveto(0)
-        if batch.current in batch.existing:
-            self.report("已存在，可载入编辑或跳过")
-        else:
-            self.request()
+        total = len(self.words)
+        left = total - self.completed
+        self.current = self.words[self.completed] if left else None
+        self.revealed = False
+        self.next.hide()
+        self.reveal.setVisible(bool(left))
+        self.done.setVisible(not left)
+        self.progress.setText(f"本轮复习    {self.completed + 1} / {total}" if left
+                              else f"本轮复习完成    {total} / {total}")
+        self.term.setPlainText(self.current["word"] if left else f"已复习 {self.completed} 个单词")
+        self.term.setAlignment(Qt.AlignCenter)
+        self.meaning.clear()
 
-    def report(self, text):
-        prefix = f"批量录入 {self.batch.progress}  ·  " if self.batch else ""
-        self.status.set(prefix + text)
+    def show_answer(self):
+        if self.current:
+            self.revealed = True
+            self.meaning.setPlainText(self.current["meaning_zh"])
+            self.meaning.selectAll()
+            self.meaning.setAlignment(Qt.AlignCenter)
+            self.meaning.moveCursor(self.meaning.textCursor().MoveOperation.Start)
+            self.reveal.hide()
+            self.next.show()
 
-    def clear_or_skip(self):
-        if not self.batch:
-            self.clear()
-        elif not self.busy and not self.guard:
-            self.advance(False)
-
-    def advance(self, saved):
-        self.batch.advance(saved)
-        if self.batch.index == len(self.batch.words):
-            self.finish_batch(stopped=False)
-            return
-        # Guard against a second click landing on a fast response or existing word.
-        self.guard = self.root.after(350, self.unlock)
-        self.show_current()
-
-    def unlock(self):
-        self.guard = None
-        self.update_controls()
-
-    def finish_batch(self, stopped=True):
-        if not self.batch:
-            return
-        summary = self.batch.summary(stopped)
-        if self.guard:
-            self.root.after_cancel(self.guard)
-            self.guard = None
-        self.batch = None
-        self.clear()
-        self.refresh()
-        self.status.set(summary)
-
-    def save(self):
-        if self.batch and (self.busy or self.guard):
-            return
-        words = self.input_words()
-        meaning = self.fields()[1]
-        if len(words) != 1 or not meaning:
-            self.report("请填写单词和中文释义")
-            return
-        word = words[0]
-        language = self.batch.language if self.batch else self.language.get()
-        try:
-            existing = self.db.duplicate(language, word)
-            if existing and existing["id"] != self.edit_id:
-                if self.batch:
-                    self.batch.existing[word] = existing
-                    self.update_controls()
-                    self.report("已存在，可载入编辑或跳过")
-                elif messagebox.askyesno("重复词条", "该词已存在，是否载入已有词条编辑？",
-                                         parent=self.root):
-                    self.load(existing)
+    def complete(self):
+        if self.current and self.revealed:
+            if not self.db.complete(self.book_id, self.current["id"], self.current["times"]):
+                self.progress.setText("词条已变化，请退出后重新开始复习")
                 return
-            if self.edit_id is None:
-                self.db.add(language, word, meaning)
-            else:
-                self.db.update(self.edit_id, word, meaning)
-        except sqlite3.Error as exc:
-            self.db_error(exc)
-            return
-        if self.batch:
-            self.refresh()
-            self.advance(True)
-        else:
-            self.clear()
-            self.refresh()
-            self.status.set("已保存")
-
-    def query(self):
-        if self.busy:
-            return
-        if self.batch:
-            row = self.batch.existing.get(self.batch.current)
-            if row and self.edit_id is None:
-                self.edit_id = row["id"]
-                self.meaning.delete("1.0", "end")
-                self.meaning.insert("1.0", row["meaning_zh"])
-                self.update_controls()
-                self.report("已载入，保存将更新原词条")
-                return
-        else:
-            words = self.input_words()
-            if not words:
-                self.status.set("请先输入单词")
-                return
-            if len(words) > 1:
-                self.start_batch(words)
-                return
-            self.word.set(words[0])
-        self.request()
-
-    def request(self):
-        fields = self.fields()
-        self.busy = True
-        self.update_controls()
-        self.report("正在查询……")
-        results = queue.Queue()
-        code = LANGUAGES[self.batch.language if self.batch else self.language.get()]
-        threading.Thread(target=lookup, args=(results, fields[0], code), daemon=True).start()
-        self.root.after(100, self.poll, results, self.revision, fields)
-
-    def poll(self, results, revision, fields):
-        if revision != self.revision:
-            return
-        try:
-            text, error = results.get_nowait()
-        except queue.Empty:
-            self.root.after(100, self.poll, results, revision, fields)
-            return
-        self.busy = False
-        self.update_controls()
-        if self.batch:
-            self.batch.query_failed = bool(error)
-        if fields != self.fields():
-            self.report("输入已更改，已忽略本次查询结果")
-        elif error:
-            self.report(error)
-        else:
-            self.meaning.delete("1.0", "end")
-            self.meaning.insert("1.0", text)
-            self.report("查询完成，请确认后保存")
+            self.completed += 1
+            self.show_current()

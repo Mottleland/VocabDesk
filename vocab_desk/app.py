@@ -1,42 +1,40 @@
 import sqlite3
-import tkinter as tk
-from tkinter import messagebox
+import sys
 
-from .config import data_dir, load_config, save_config
+from PySide6.QtWidgets import QApplication
+
+from .config import data_dir, load_config
 from .database import Database
 from .main_window import MainWindow
+from .styles import prompt
 
 
 def main():
-    root = tk.Tk()
-    root.withdraw()
-    root.title("词汇浮窗")
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
     folder = data_dir()
     path = folder / "vocab.db"
+    config_path = folder / "config.json"
     try:
         folder.mkdir(parents=True, exist_ok=True)
         db = Database(path)
     except (OSError, sqlite3.Error) as exc:
-        messagebox.showerror("无法打开数据库", f"{path}\n{exc}", parent=root)
-        root.destroy()
+        prompt(None, "无法打开数据库", f"{path}\n{exc}", "关闭", cancel=False)
         return
 
-    config_path = folder / "config.json"
-    config = load_config(config_path)
-    root.minsize(380, 520)
-    root.resizable(True, True)
-    root.geometry(config["geometry"])
-    window = MainWindow(root, db, config)
+    def handle_error(kind, exc, traceback):
+        if issubclass(kind, sqlite3.Error):
+            prompt(app.activeWindow(), "数据库操作失败", f"{path}\n{exc}", "知道了", cancel=False)
+        else:
+            sys.__excepthook__(kind, exc, traceback)
 
-    def close():
-        try:
-            save_config(config_path, geometry=root.geometry(),
-                        language=window.language.get(), topmost=window.topmost.get())
-        except OSError as exc:
-            messagebox.showerror("无法保存窗口设置", f"{config_path}\n{exc}", parent=root)
+    sys.excepthook = handle_error
+    try:
+        window = MainWindow(db, load_config(config_path), config_path)
+        window.show()
+        app.exec()
+        # Keep QThread instances alive until outstanding urllib calls return.
+        for worker in list(window.detail.workers):
+            worker.wait()
+    finally:
         db.close()
-        root.destroy()
-
-    root.protocol("WM_DELETE_WINDOW", close)
-    root.deiconify()
-    root.mainloop()

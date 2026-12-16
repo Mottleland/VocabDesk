@@ -1,145 +1,98 @@
-"""Windows GUI integration tests, offline and isolated from real vocabulary."""
-import tempfile
 import threading
-import time
-import tkinter as tk
-import unittest
-from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import call
 
-from vocab_desk.config import load_config
-from vocab_desk.database import Database
-from vocab_desk.main_window import MainWindow
+
+from .gui_smoke import WindowCase
 from vocab_desk.translator import TranslationError
 
 
-class BatchWindowTest(unittest.TestCase):
+class BatchWindowTest(WindowCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.db = Database(Path(folder.name) / "old.db")
+        super().setUp()
         self.db.add("英语", "cat", "猫")
-        self.db.close()
-        self.db = Database(self.db.path)
-        self.addCleanup(self.db.close)
-        self.root = tk.Tk()
-        self.addCleanup(self.root.destroy)
-        self.root.geometry("380x520")
-        self.w = MainWindow(self.root, self.db, load_config(Path(folder.name) / "config.json"))
-        self.root.update()
-        self.confirm = self.enterContext(patch("tkinter.messagebox.askokcancel", return_value=True))
-        self.lookup = self.enterContext(patch("vocab_desk.main_window.translate", return_value="苹果"))
-
-    def wait(self):
-        deadline = time.monotonic() + 3
-        while self.w.busy or self.w.guard:
-            self.root.update()
-            time.sleep(.01)
-            self.assertLess(time.monotonic(), deadline)
-        self.root.update()
+        self.db.create_book("英语", "阅读")
+        self.win.open_book(self.db.books("英语")[1])
+        self.w.caption.click()
 
     def start(self, words):
-        self.w.word.set(words)
-        self.w.query_button.invoke()
+        self.w.word.setText(words)
+        self.w.query_button.click()
 
-    def test_confirm_skip_existing_and_save(self):
+    def test_batch(self):
         w = self.w
         self.start("apple, banana，cat, APPLE")
-        self.assertTrue(w.languages.instate(["disabled"]))
-        self.assertTrue(w.secondary.instate(["disabled"]))
+        self.assertFalse(w.secondary.isEnabled())
         self.wait()
         self.assertEqual(w.fields(), ("apple", "苹果"))
         self.assertEqual(self.db.count("英语"), 1)
-        self.assertEqual(self.lookup.call_args_list, [call("apple", "en")])
-        w.meaning.insert("end", "树")
-        w.save_button.invoke()
-        w.save_button.invoke()
+        w.meaning.setPlainText("苹果树")
+        w.save_button.click()
+        w.save_button.click()
         self.assertEqual(w.fields(), ("banana", ""))
-        self.assertEqual(self.db.duplicate("英语", "apple")["meaning_zh"], "苹果树")
         self.wait()
-        w.secondary.invoke()
-        w.secondary.invoke()
+        w.secondary.click()
+        w.secondary.click()
         self.wait()
-        self.assertEqual(w.fields(), ("cat", ""))
-        self.assertEqual(self.lookup.call_args_list, [call("apple", "en"), call("banana", "en")])
-        self.assertTrue(w.save_button.instate(["disabled"]))
-        self.assertGreater(w.stop.winfo_width(), 50)
-        w.query_button.invoke()
-        self.assertEqual(w.fields(), ("cat", "猫"))
-        w.meaning.insert("end", "咪")
-        w.secondary.invoke()
-        self.assertEqual(self.db.duplicate("英语", "cat")["meaning_zh"], "猫")
-        self.assertFalse(self.db.duplicate("英语", "banana"))
-        self.assertIn("保存 1  跳过 2  重复 2  失败 0", w.status.get())
-        self.assertIsNone(w.batch)
+        self.assertIn("默认单词本", w.status.text())
+        self.assertFalse(w.save_button.isEnabled())
+        self.assertFalse(w.query_button.isEnabled())
+        w.secondary.click()
+        self.assertEqual(self.lookup.call_args_list, [call("apple","en"), call("banana","en")])
+        self.assertEqual(self.db.duplicate("英语","cat")["meaning_zh"], "猫")
+        row, = self.db.search("英语", notebook_id=w.book_id)
+        self.assertEqual(row["meaning_zh"], "苹果树")
+        self.assertIn("保存 1  跳过 2  重复 2  失败 0", w.status.text())
 
-    def test_manual_and_failure(self):
+    def test_manual(self):
         w = self.w
         self.lookup.side_effect = TranslationError("离线")
         self.start("a,b,c")
         self.wait()
-        w.save_button.invoke()
+        w.save_button.click()
         self.assertEqual(w.batch.index, 0)
-        w.meaning.insert("end", "手工")
-        w.save_button.invoke()
+        w.meaning.setPlainText("手工")
+        w.save_button.click()
         self.wait()
-        w.secondary.invoke()
+        w.secondary.click()
         self.wait()
-        self.assertEqual(w.word.get(), "c")
-        w.secondary.invoke()
+        self.assertEqual(w.word.text(), "c")
+        w.secondary.click()
         self.assertEqual(self.db.duplicate("英语", "a")["meaning_zh"], "手工")
-        self.assertIn("失败 2", w.status.get())
+        self.assertIn("失败 2", w.status.text())
 
-    def test_cancel_and_one(self):
+    def test_cancel(self):
         self.confirm.return_value = False
         self.start("a,b")
         self.lookup.assert_not_called()
         self.assertEqual(self.w.fields(), ("a,b", ""))
-        self.start(" ,take off，")
-        self.wait()
-        self.lookup.assert_called_once_with("take off", "en")
-        self.assertIsNone(self.w.batch)
 
-    def test_old_phrase_and_explicit_update(self):
-        key = self.db.add("英语", "Washington, D.C.", "华盛顿")
-        self.w.load(self.db.duplicate("英语", "Washington, D.C."))
-        self.w.meaning.insert("end", "特区")
-        self.w.save_button.invoke()
-        self.assertEqual(self.w.rows[str(key)]["meaning_zh"], "华盛顿特区")
-        self.start("cat,dog")
-        self.lookup.assert_not_called()
-        self.w.query_button.invoke()
-        self.w.meaning.insert("end", "咪")
-        self.w.save_button.invoke()
-        self.wait()
-        self.w.stop.invoke()
-        self.assertEqual(self.db.duplicate("英语", "cat")["meaning_zh"], "猫咪")
-        self.assertEqual(self.db.count("英语"), 2)
-
-    def test_stop_during_lookup(self):
+    def test_stop_late_response(self):
         release = threading.Event()
         self.addCleanup(release.set)
-
-        def slow(word, code):
-            if word == "two":
-                release.wait(3)
-            return "旧结果"
-
-        self.lookup.side_effect = slow
+        self.lookup.side_effect = lambda word, code: "旧结果" if word == "one" or release.wait(2) else ""
         self.start("one,two,three")
         self.wait()
-        self.w.save_button.invoke()
-        self.w.stop.invoke()
-        self.w.word.set("new")
+        self.w.save_button.click()
+        self.w.stop.click()
+        self.w.word.setText("new")
         release.set()
-        self.root.after(250, self.root.quit)
-        self.root.mainloop()
+        self.wait()
         self.assertEqual(self.w.fields(), ("new", ""))
         self.assertEqual(self.db.count("英语"), 2)
-        self.assertIsNotNone(self.db.duplicate("英语", "one"))
         self.assertEqual(self.lookup.call_count, 2)
-        self.assertFalse(self.w.languages.instate(["disabled"]))
 
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_existing(self):
+        self.db.add("英语", "a", "旧", self.w.book_id)
+        self.start("a,b")
+        self.w.query_button.click()
+        self.assertEqual(self.w.fields(), ("a", "旧"))
+        self.w.meaning.setPlainText("新")
+        self.w.save_button.click()
+        self.wait()
+        self.w.stop.click()
+        self.assertEqual(self.db.duplicate("英语","a")["meaning_zh"], "新")
+        self.w.word.setText("cat")
+        self.w.meaning.setPlainText("冲突")
+        self.w.save_button.click()
+        self.assertIn("默认单词本", self.w.status.text())
+        self.assertEqual(self.db.duplicate("英语","cat")["meaning_zh"], "猫")
