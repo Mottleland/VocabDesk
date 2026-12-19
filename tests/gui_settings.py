@@ -9,6 +9,9 @@ from tests.gui_smoke import WindowCase
 from vocab_desk import translation as tr
 from vocab_desk.config import load_config
 from vocab_desk.settings import SettingsDialog
+from vocab_desk.styles import prompt as real_prompt
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QPushButton
 from vocab_desk.translator import TranslationError
 
 
@@ -193,6 +196,91 @@ class SettingsTests(WindowCase):
         self.post.assert_called_once()
         self.lookup.assert_not_called()
         self.assertIn("失败 2", w.status.text())
+        self.assertEqual(self.confirm.call_count, 2)
+
+    def test_retry_full_batch_after_timeout(self):
+        self.enable()
+        self.win.open_book(self.book)
+        words = ["se llama"] + [f"word{i}" for i in range(1, 14)]
+        data = [{"word": word, "id": i, "meaning": f"释义{i}"} for i, word in enumerate(words, 1)]
+        self.post.side_effect = [TranslationError("网络连接或读取响应超时"),
+                                 {"choices": [{"message": {"content": json.dumps(data)}}]}]
+        self.confirm.side_effect = [True, True]
+        w = self.w
+        w.caption.click()
+        w.word.setText(",".join(words))
+        w.query_button.click()
+        self.wait()
+        self.assertEqual(self.post.call_count, 2)
+        self.assertEqual(self.post.call_args_list[0], self.post.call_args_list[1])
+        self.assertEqual(w.batch.words, words)
+        self.assertEqual(w.batch.progress, "1/14")
+        self.assertEqual(w.fields(), ("se llama", "释义1"))
+        self.assertEqual(self.db.count("英语"), 0)
+        w.save_button.click()
+        self.wait()
+        self.assertEqual(w.fields(), ("word1", "释义2"))
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_retry_only_missing(self):
+        self.enable()
+        self.win.open_book(self.book)
+        w = self.w
+        self.confirm.side_effect = [True, True]
+        self.post.side_effect = [
+            {"choices": [{"message": {"content": '[{"id":1,"word":"a","meaning":"甲"},{"id":3,"word":"c","meaning":"丙"}]'}}]},
+            {"choices": [{"message": {"content": '[{"id":1,"word":"b","meaning":"乙"}]'}}]}]
+        w.caption.click()
+        w.word.setText("a,b,c")
+        w.query_button.click()
+        self.wait()
+        w.save_button.click()
+        self.wait()
+        self.assertEqual(w.fields(), ("b", "乙"))
+        items = json.loads(self.post.call_args.args[2]["messages"][1]["content"])["items"]
+        self.assertEqual(items, [{"id": 1, "word": "b"}])
+        w.secondary.click()
+        self.wait()
+        self.assertEqual(w.fields(), ("c", "丙"))
+        self.assertEqual(self.db.count("英语"), 1)
+
+    def test_manual_dialog_preserves_all_words(self):
+        self.enable()
+        self.win.open_book(self.book)
+        w = self.w
+        words = ["se llama"] + [f"word{i}" for i in range(1, 14)]
+        self.post.side_effect = TranslationError("模拟超时")
+        buttons = {}
+
+        def choose_manual():
+            dialog = self.app.activeModalWidget()
+            buttons.update({b.text(): b for b in dialog.findChildren(QPushButton)})
+            if "手工录入" in buttons:
+                buttons["手工录入"].click()
+            else:
+                dialog.reject()
+
+        def answer(*args, **kwargs):
+            if args[1] != "翻译失败":
+                return True
+            QTimer.singleShot(60, choose_manual)
+            return real_prompt(*args, **kwargs)
+
+        self.confirm.side_effect = answer
+        w.caption.click()
+        w.word.setText(",".join(words))
+        w.query_button.click()
+        self.wait()
+        self.assertEqual(set(buttons), {"手工录入", "重试"})
+        self.assertEqual(w.batch.words, words)
+        w.meaning.setPlainText("名叫")
+        w.save_button.click()
+        self.wait()
+        self.assertEqual(w.batch.progress, "2/14")
+        self.assertEqual(w.fields(), ("word1", ""))
+        self.assertEqual(self.db.duplicate("英语", "se llama")["meaning_zh"], "名叫")
+        self.post.assert_called_once()
+        self.assertEqual(self.confirm.call_count, 2)
 
     def test_stop_drops_late_ai_batch(self):
         self.enable()

@@ -30,7 +30,8 @@ class WindowCase(unittest.TestCase):
         self.app.processEvents()
         self.w = self.win.detail
         self.book = self.db.books("英语")[0]
-        self.confirm = self.enterContext(patch("vocab_desk.styles.prompt", return_value=True))
+        self.confirm = self.enterContext(patch("vocab_desk.styles.prompt",
+                                              side_effect=lambda _, title, *args, **kw: title != "翻译失败"))
         self.lookup = self.enterContext(patch("vocab_desk.translator.translate", return_value="苹果"))
 
     def close_window(self):
@@ -91,12 +92,12 @@ class WindowTest(WindowCase):
         self.assertIs(win.stack.currentWidget(), win.dashboard)
         win.pin.click()
         self.assertFalse(win.windowFlags() & Qt.WindowStaysOnTopHint)
-        win.resize(400, 600)
+        win.resize(350, 500)
         win.close()
         settings = load_config(self.path)
         self.assertFalse(settings["topmost"])
         self.assertEqual(settings["language"], "法语")
-        self.assertTrue(settings["geometry"].startswith("400x600"))
+        self.assertTrue(settings["geometry"].startswith("350x500"))
 
     def test_single_and_edit(self):
         self.win.open_book(self.book)
@@ -144,7 +145,7 @@ class WindowTest(WindowCase):
         self.win.resize(400, 600)
         self.win.open_book(self.book)
         w = self.w
-        self.assertEqual((self.win.minimumWidth(), self.win.minimumHeight()), (400, 600))
+        self.assertEqual((self.win.minimumWidth(), self.win.minimumHeight()), (350, 500))
         w.arrow.click()
         w.word.setText("draft")
         w.meaning.setPlainText("草稿")
@@ -291,6 +292,34 @@ class WindowTest(WindowCase):
         self.assertIn("本轮复习完成", r.progress.text())
         self.assertIn("3 / 3", r.progress.text())
         self.assertTrue(r.done.isVisible())
+
+    def test_transparency_and_short_layout(self):
+        win = self.win
+        win.resize(350, 500)
+        self.db.add("英语", "desk", "书桌")
+        win.open_book(self.book)
+        w = self.w
+        QTest.qWait(70)
+        self.assertEqual((win.width(), win.height()), (350, 500))
+        w.caption.click()
+        w.word.setText("draft")
+        QTest.qWait(60)
+        self.assertTrue(w.save_button.isVisible())
+        self.assertTrue(w.listing.isVisible())
+        self.assertTrue(w.rect().contains(w.editor.geometry()))
+        w.caption.click()
+        win.transparent.click()
+        QTest.qWait(120)
+        self.assertTrue(win.windowFlags() & Qt.FramelessWindowHint)
+        self.assertTrue(w.tree.isVisible())
+        self.assertFalse(w.listing.graphicsEffect().isEnabled())
+        self.assertEqual(win.grab().toImage().pixelColor(3, 3).alpha(), 0)
+        QTest.keyClick(win, Qt.Key_Escape)
+        QTest.qWait(80)
+        self.assertFalse(win.windowFlags() & Qt.FramelessWindowHint)
+        self.assertTrue(w.listing.graphicsEffect().isEnabled())
+        self.assertEqual(w.word.text(), "draft")
+        self.assertEqual(win.grab().toImage().pixelColor(3, 3).alpha(), 255)
 
     def test_review_and_layout(self):
         self.db.add("英语", "word", "释义")

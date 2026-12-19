@@ -3,6 +3,7 @@ import re
 import sqlite3
 
 from PySide6.QtCore import Qt, Signal, QSize
+from PySide6.QtGui import QShortcut, QKeySequence
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QGridLayout, QSpinBox,
     QMainWindow, QMenu, QScrollArea, QSizePolicy, QStackedWidget,
     QTextEdit, QWidget)
@@ -48,7 +49,7 @@ class NotebookCard(SurfaceCard):
         self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.title.setToolTip(self.name)
         self.box.addWidget(self.title)
-        self.box.addWidget(label(f"{book['language_name']}   ·   {book['total']} 个单词"))
+        self.box.addWidget(label(f"{book['language_name']} · {book['total']} 词", "muted"))
         self.box.addStretch()
         stamp = datetime.fromisoformat(book["updated_at"])
         days = (date.today() - stamp.date()).days
@@ -83,7 +84,8 @@ class MainWindow(QMainWindow):
         self.config_path = config_path
         self.setWindowTitle("Vocab Desk")
         self.setWindowIcon(icon("book", size=32))
-        self.setMinimumSize(400, 600)
+        self.setMinimumSize(350, 500)
+        self.setAttribute(Qt.WA_TranslucentBackground)
         self.setStyleSheet(ui.QSS)
         root = ui.Background()
         self.setCentralWidget(root)
@@ -92,6 +94,7 @@ class MainWindow(QMainWindow):
         self.outer.addLayout(header)
         self.brand = label("Vocab Desk", "brand")
         self.logo = label()
+        self.logo.setObjectName("logo")
         self.logo.setPixmap(icon("book", size=30).pixmap(QSize(30, 30), self.devicePixelRatioF()))
         self.back = button("我的单词本", self.go_back, symbol="back")
         self.title = label("", "title", True)
@@ -107,10 +110,15 @@ class MainWindow(QMainWindow):
         self.settings.setToolTip("全局设置")
         self.settings.setAccessibleName("全局设置")
         self.settings.setFixedWidth(32)
+        self.transparent = button("透明", self.toggle_transparency)
+        self.transparent.setCheckable(True)
+        self.transparent.setToolTip("只显示文字，按 Esc 恢复窗口")
+        self.escape = QShortcut(QKeySequence("Esc"), self)
+        self.escape.activated.connect(self.restore_background)
         self.pin.setChecked(config["topmost"])
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.pin.isChecked())
         for widget in (self.logo, self.brand, self.back, self.title, self.language, self.lang_tag,
-                       self.pin, self.settings):
+                       self.transparent, self.pin, self.settings):
             header.addWidget(widget, int(widget is self.title))
         self.stack = QStackedWidget()
         self.outer.addWidget(self.stack, 1)
@@ -151,23 +159,62 @@ class MainWindow(QMainWindow):
         self.show()
         self.move(position)
 
+    def restore_background(self):
+        if self.transparent.isChecked():
+            self.transparent.click()
+
+    def toggle_transparency(self, enabled):
+        geometry = self.geometry()
+        self.transparent.setText("恢复" if enabled else "透明")
+        self.setWindowFlag(Qt.FramelessWindowHint, enabled)
+        self.setWindowFlag(Qt.NoDropShadowWindowHint, enabled)
+        self.centralWidget().text_only = enabled
+        self.setProperty("textOnly", enabled)
+        self.setStyleSheet(ui.TEXT_ONLY if enabled else ui.QSS)
+        self.settings.setVisible(not enabled)
+        self.detail.arrow.setVisible(not enabled)
+        self.detail.search.setClearButtonEnabled(not enabled)
+        for action in self.detail.search.actions():
+            action.setVisible(not enabled)
+        self.update_title()
+        ui.style_text_mode(self.centralWidget(), enabled)
+        self.setGeometry(geometry)
+        self.show()
+        self.activateWindow()
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if not hasattr(self, "stack"):
             return
-        margin = 14 if self.height() < 640 or self.width() < 615 else 22
+        compact = self.height() < 580 or self.width() < 450
+        margin = 9 if compact else 14 if self.height() < 640 or self.width() < 615 else 22
+        self.outer.setSpacing(6 if compact else 14)
         self.outer.setContentsMargins(margin, margin, margin, margin)
-        self.detail.compact(self.height() < 640 or self.width() < 500)
+        self.detail.compact(self.height() < 640 or self.width() < 500, compact)
+        m = 12 if compact else 30
+        self.review.box.setContentsMargins(m, m, m, m)
+        self.review.box.setSpacing(5 if compact else 16)
         self.update_title()
 
     def update_title(self):
-        narrow = self.width() < 500
-        self.logo.setVisible(not narrow and self.stack.currentWidget() is self.dashboard)
+        narrow = self.width() < 590
+        tiny = self.width() < 450
+        text_only = self.transparent.isChecked()
+        self.pin.setText("" if tiny and not text_only else "置顶")
+        self.pin.setToolTip("置顶")
+        self.pin.setFixedWidth(34 if tiny else 78)
+        self.brand.setText("Vocab" if tiny else "Vocab Desk")
+        self.language.setFixedWidth(118)
+        self.lang_tag.setVisible(not tiny and self.stack.currentWidget() is not self.dashboard)
+        self.transparent.setFixedWidth(56)
+        self.logo.setVisible(not self.transparent.isChecked() and not narrow and self.stack.currentWidget() is self.dashboard)
         back = "退出复习" if self.stack.currentWidget() is self.review else "我的单词本"
         self.back.setText("返回" if narrow and back == "我的单词本" else back)
+        if tiny:
+            self.back.setText("返回")
         self.back.setToolTip(back)
         self.title.setText(self.title.fontMetrics().elidedText(
-            self.title.toolTip(), Qt.ElideRight, max(80, self.width() - (295 if narrow else 365))))
+            self.title.toolTip(), Qt.ElideRight, max(65, self.width() - (260 if tiny else 380))))
 
     def page(self, target):
         home = target is self.dashboard
@@ -201,6 +248,8 @@ class MainWindow(QMainWindow):
         new.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         grid.addWidget(new, len(books)//2, len(books)%2)
         self.area.setWidget(body)
+        if self.transparent.isChecked():
+            ui.style_text_mode(body, True)
 
     def name_book(self, book=None):
         name = ui.prompt(self, "重命名单词本" if book else "新建单词本",
@@ -380,6 +429,7 @@ class ReviewPage(SurfaceCard):
         self.meaning = QTextEdit(readOnly=True)
         for field in (self.term, self.meaning):
             field.setObjectName("flash")
+            field.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
             self.box.addWidget(field, 2)
         self.term.setStyleSheet("font-size:32px;font-weight:600;")
         self.meaning.setStyleSheet(f"font-size:19px;color:{ui.MUTED}")

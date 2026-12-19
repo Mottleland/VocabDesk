@@ -72,6 +72,45 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{background:transp
 QTextEdit#flash {{background:transparent;border:none;}}
 """
 
+TEXT_ONLY = f"""
+QMainWindow, QWidget {{background:transparent; border:none; color:{INK};
+    font-family:"Microsoft YaHei UI","Segoe UI";font-size:14px;outline:none;}}
+QLabel#brand, QLabel#title, QPushButton#fold {{font-size:16px;font-weight:600;}}
+QLabel#heading {{font-size:21px;font-weight:700;}}
+QLabel#muted {{font-size:13px;}}
+QPushButton, QComboBox, QLineEdit, QTextEdit {{padding:4px 2px;min-height:21px;}}
+QPushButton#fold {{text-align:left;}}
+QPushButton#primary, QPushButton:checked, QPushButton:hover, QTreeWidget::item:selected {{
+    color:#155ABB;font-weight:600;}}
+QPushButton#danger {{color:#B52B36;}}
+QPushButton:disabled {{color:#747B88;}}
+QTreeWidget::item {{padding:4px;}}
+QComboBox::drop-down, QScrollBar:vertical {{width:0;}}
+QListView#options, QMenu {{background:white;border:1px solid {LINE};padding:5px;}}
+QListView#options::item:selected, QMenu::item:selected {{background:{TINT};}}
+QMenu::item {{padding:6px;}}
+"""
+
+
+def style_text_mode(root, enabled):
+    for card in root.findChildren(SurfaceCard):
+        card.graphicsEffect().setEnabled(not enabled and card.objectName() != "folded")
+    for widget in root.findChildren(QLabel):
+        if not widget.pixmap().isNull() and widget.objectName() != "logo":
+            widget.setVisible(not enabled)
+    for btn in root.findChildren(QPushButton):
+        if enabled and not btn.icon().isNull():
+            btn.setProperty("savedIcon", btn.icon())
+            btn.setIcon(QIcon())
+            if btn.toolTip() == "单词本选项":
+                btn.setText("管理")
+        elif not enabled and btn.property("savedIcon") is not None:
+            btn.setIcon(btn.property("savedIcon"))
+            btn.setProperty("savedIcon", None)
+            if btn.toolTip() == "单词本选项":
+                btn.setText("")
+
+
 PATHS = {
     "gear": "M10 2H14L15 5L17 6L20 5L22 9L20 11V13L22 15L20 19L17 18L15 19L14 22H10L9 19L7 18L4 19L2 15L4 13V11L2 9L4 5L7 6L9 5ZM16 12A4 4 0 1 1 8 12A4 4 0 1 1 16 12",
     "book": "M12 6Q7 3 2 5V19Q7 17 12 20Q17 17 22 19V5Q17 3 12 6V20",
@@ -164,6 +203,8 @@ class Selector(QComboBox):
 
     def paintEvent(self, event):
         super().paintEvent(event)
+        if self.window().property("textOnly"):
+            return
         painter = QPainter(self)
         icon("down", MUTED).paint(painter, self.width()-24, (self.height()-16)//2, 16, 16)
         painter.end()
@@ -171,6 +212,8 @@ class Selector(QComboBox):
 
 class Background(QWidget):
     def paintEvent(self, event):
+        if getattr(self, "text_only", False):
+            return
         gradient = QLinearGradient(0, 0, self.width(), self.height())
         for pos, color in [(0, "#E2F5FA"), (.52, "#F0EFF8"), (1, "#FAEAF0")]:
             gradient.setColorAt(pos, QColor(color))
@@ -205,7 +248,7 @@ class Dialog(QDialog):
         self.box = card.box
 
 
-def prompt(parent, title, message, action, *, danger=False, initial=None, cancel=True):
+def prompt(parent, title, message, action, *, danger=False, initial=None, cancel=True, cancel_text="取消"):
     dialog = Dialog(parent, title)
     dialog.box.addWidget(label(title, "title"))
     body = label(message)
@@ -218,7 +261,7 @@ def prompt(parent, title, message, action, *, danger=False, initial=None, cancel
     actions = layout(horizontal=True)
     actions.addStretch()
     if cancel:
-        dismiss = button("取消", dialog.reject, "quiet")
+        dismiss = button(cancel_text, dialog.reject, "quiet")
         actions.addWidget(dismiss)
         if danger:
             dismiss.setDefault(True)

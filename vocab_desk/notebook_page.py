@@ -195,7 +195,7 @@ class NotebookPage(QWidget):
         self.editor.setObjectName("card" if expanded else "folded")
         self.editor.style().unpolish(self.editor)
         self.editor.style().polish(self.editor)
-        self.editor.graphicsEffect().setEnabled(expanded)
+        self.editor.graphicsEffect().setEnabled(expanded and not self.window().property("textOnly"))
         self.update_editor_spacing()
         self.caption.setText("批量录入" if expanded and self.batch else "添加单词")
         self.arrow.setIcon(ui.icon("up" if expanded else "down"))
@@ -208,9 +208,11 @@ class NotebookPage(QWidget):
         else:
             self.editor.box.setContentsMargins(12, 3, 6, 3)
 
-    def compact(self, small):
+    def compact(self, small, compact=False):
+        self.layout().setSpacing(4 if compact else 10)
+        self.review.setText("复习" if compact else "启动复习")
         self.meaning.setFixedHeight(64 if small else 86)
-        m = 12 if small else 16
+        m = 8 if compact else 12 if small else 16
         self.listing.box.setContentsMargins(m, m, m, m)
         self.update_editor_spacing()
         self.listing.box.setSpacing(6 if small else 9)
@@ -445,8 +447,30 @@ class NotebookPage(QWidget):
             self.meaning.setPlainText(text)
             self.report("已填入批量释义，请确认后保存")
         else:
-            self.report(batch.translation_error or "该词未匹配到释义，可单独查询或手动填写")
+            error = batch.translation_error or "该词未匹配到释义，可单独查询或手动填写"
+            self.report(error)
             self.once.setVisible(self.service.engine == "llm")
+            if not batch.manual and self.service.engine == "llm":
+                self.offer_retry(error, self.service, batch.pending_words)
+            else:
+                self.meaning.setFocus()
+
+    def offer_retry(self, error, service, words=None):
+        if words:
+            detail = (f"当前进度 {self.batch.progress}，整批词条已保留。"
+                      f"重试将向 {service.name} 一次请求剩余 {len(words)} 个未翻译的新词。")
+        else:
+            detail = f"已保留当前输入。重试将再次用 {service.name} 查询当前词。"
+        if ui.prompt(self, "翻译失败", f"{error}\n\n{detail}", "重试", cancel_text="手工录入"):
+            self.request(service=service, words=words)
+            return
+        if words:
+            self.batch.manual = True
+        if not self.inline:
+            self.caption.setChecked(True)
+        field = self.inline.meaning if self.inline else self.meaning
+        field.setFocus()
+        self.report("请手工填写释义后保存")
 
     def report(self, text):
         prefix = f"批量录入 {self.batch.progress}  ·  " if self.batch else ""
@@ -535,7 +559,8 @@ class NotebookPage(QWidget):
         self.busy = True
         self.controls()
         self.report(f"正在一次查询 {len(words)} 个新词……" if words else "正在查询……")
-        worker = Lookup(self.generation, self.fields(), self.book["language_code"], service or self.service, words)
+        self.request_service = service or self.service
+        worker = Lookup(self.generation, self.fields(), self.book["language_code"], self.request_service, words)
         self.workers.add(worker)
         worker.result.connect(self.receive, Qt.QueuedConnection)
         worker.finished.connect(self.cleanup, Qt.QueuedConnection)
@@ -552,7 +577,8 @@ class NotebookPage(QWidget):
         self.busy = False
         self.controls()
         if self.batch and bulk:
-            self.batch.translations = text if isinstance(text, dict) else {}
+            if isinstance(text, dict):
+                self.batch.translations.update(text)
             self.batch.translation_error = error
             if fields != self.fields():
                 self.report("已保留手动输入，其余词按顺序展示")
@@ -566,6 +592,7 @@ class NotebookPage(QWidget):
         elif error:
             self.report(error)
             self.once.setVisible(self.service.engine == "llm")
+            self.offer_retry(error, self.request_service)
         else:
             field = self.inline.meaning if self.inline else self.meaning
             if fields[1] and not ui.prompt(self, "已有释义", f"用查询结果替换当前内容？\n{text[:120]}", "替换"):

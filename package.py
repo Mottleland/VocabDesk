@@ -1,4 +1,4 @@
-"""Build a windowed one-folder distribution with the current Python runtime."""
+"""Build a standalone Windows executable in dist/VocabDesk.exe."""
 from pathlib import Path
 import ssl
 import subprocess
@@ -7,7 +7,7 @@ import sys
 
 def main():
     args = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
-            "--windowed", "--name", "VocabDesk", "--exclude-module", "tkinter",
+            "--onefile", "--windowed", "--name", "VocabDesk", "--exclude-module", "tkinter",
             "--hidden-import", "PySide6.QtSvg", "--hidden-import", "keyring.backends.Windows",
             "--collect-submodules", "win32ctypes", "--copy-metadata", "keyring"]
     # Some Python builds load this distrust list alongside ssl.py

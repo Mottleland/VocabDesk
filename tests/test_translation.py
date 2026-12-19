@@ -99,6 +99,30 @@ class TranslationTests(unittest.TestCase):
             limit = payload.get("max_tokens") or payload["generationConfig"]["maxOutputTokens"]
             self.assertEqual(limit, 320)
 
+    def test_gemini_spanish_structured_batch(self):
+        text = json.dumps([{"id": "2", "word": " Padre ", "meaning": "父亲"},
+                           {"id": "1", "word": "madre", "meaning": "母亲"}])
+        self.respond({"candidates": [{"content": {"parts": [{"text": text}]}}]})
+        result = ai("gemini").translate_batch(["madre", "padre"], "es", KEY)
+        self.assertEqual(result, {"madre": "母亲", "padre": "父亲"})
+        self.open.assert_called_once()
+        config = json.loads(self.open.call_args.args[0].data)["generationConfig"]
+        self.assertEqual(config["responseMimeType"], "application/json")
+        self.assertEqual(config["responseJsonSchema"]["items"]["required"], ["id", "word", "meaning"])
+        self.assertEqual(config["thinkingConfig"]["thinkingLevel"], "LOW")
+
+    def test_gemini_cutoff_and_bad_ids(self):
+        for text in ("", "[", '[{"id":1,"word":"padre"'):
+            self.respond({"candidates": [{"finishReason": "MAX_TOKENS",
+                                          "content": {"parts": [{"text": text}]}}]})
+            with self.assertRaisesRegex(TranslationError, "Token"):
+                ai("gemini").translate_batch(["padre", "madre"], "es", KEY)
+        for index in ("1", 2, True):
+            word = "madre" if index == "1" else "padre"
+            raw = json.dumps([{"id": index, "word": word, "meaning": "错误"}])
+            with self.assertRaisesRegex(TranslationError, "编号"):
+                tr.parse_batch(raw, ["padre", "madre"])
+
     def test_incomplete_or_ambiguous_batch(self):
         words = ["a", "b", "c", "d"]
         raw = ('```json\n[{"id":2,"word":"b","meaning":"乙"},'

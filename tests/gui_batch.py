@@ -61,6 +61,7 @@ class BatchWindowTest(WindowCase):
         self.assertIn("失败 2", w.status.text())
 
     def test_cancel(self):
+        self.confirm.side_effect = None
         self.confirm.return_value = False
         self.start("a,b")
         self.lookup.assert_not_called()

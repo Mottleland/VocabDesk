@@ -21,10 +21,13 @@ class Batch:
     query_failed: bool = False
     translations: dict[str, str] | None = None
     translation_error: str = ""
+    manual: bool = False
 
     @property
     def pending_words(self):
-        return tuple(word for word in self.words[self.index:] if word not in self.existing)
+        translated = self.translations or {}
+        return tuple(word for word in self.words[self.index:]
+                     if word not in self.existing and word not in translated)
 
     @classmethod
     def prepare(cls, db, language, words):
